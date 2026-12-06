@@ -1,5 +1,7 @@
 # stet
 
+[![Docs](https://img.shields.io/badge/docs-burst--core.dev-blue)](https://burst-core.dev/stet/)
+
 Cloud bursting for TypeScript — AWS parallel map.
 
 `stet` is part of the [burst family](https://github.com/scttfrdmn/burst-core) of cloud-bursting libraries. It offloads parallel work to AWS ECS/Fargate workers with a single function call.
