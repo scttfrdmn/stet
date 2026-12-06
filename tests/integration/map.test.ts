@@ -5,7 +5,7 @@
  * Real AWS:            BURST_INTEGRATION_TEST=1  (with real AWS credentials, no AWS_ENDPOINT_URL)
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { S3Client, ListObjectsV2Command, GetObjectCommand } from '@aws-sdk/client-s3'
 import {
   requireIntegration,
@@ -40,6 +40,10 @@ afterAll(async () => {
   await substrateServer.cleanup()
 })
 
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
 beforeEach(async () => {
   await resetSubstrate(substrateServer)
   await createBucket(s3, testConfig.s3Bucket, testConfig.region)
@@ -65,7 +69,7 @@ describe('basic ordering', () => {
     let capturedSessionId = ''
 
     vi.spyOn(session, '_launchWorkers').mockImplementation(
-      async (_ecs, _s3, sessionId, _imageUri, _chunkCount) => {
+      async (_ecs, _ec2, _s3, sessionId) => {
         capturedSessionId = sessionId
         await simulateWorkers(s3, testConfig.s3Bucket, sessionId, items, fn, 3)
       },
@@ -88,7 +92,7 @@ describe('out-of-order chunk completion', () => {
     const { taskId } = await import('../../src/session.js')
 
     vi.spyOn(session, '_launchWorkers').mockImplementation(
-      async (_ecs, _s3client, sessionId) => {
+      async (_ecs, _ec2, _s3client, sessionId) => {
         const chunks = chunkItems(items, 5)
         for (let i = chunks.length - 1; i >= 0; i--) {
           const results = chunks[i]!.map((x) => (x as number) ** 2)
@@ -122,7 +126,7 @@ describe('task files in S3', () => {
     const taskFilesAtLaunch: string[] = []
 
     vi.spyOn(session, '_launchWorkers').mockImplementation(
-      async (_ecs, _s3client, sessionId, _uri, chunkCount) => {
+      async (_ecs, _ec2, _s3client, sessionId, _uri, chunkCount) => {
         const resp = await s3.send(new ListObjectsV2Command({
           Bucket: testConfig.s3Bucket,
           Prefix: `sessions/${sessionId}/tasks/`,
@@ -150,7 +154,7 @@ describe('manifest', () => {
     let capturedSessionId = ''
 
     vi.spyOn(session, '_launchWorkers').mockImplementation(
-      async (_ecs, _s3, sessionId, _uri, chunkCount) => {
+      async (_ecs, _ec2, _s3, sessionId, _uri, chunkCount) => {
         capturedSessionId = sessionId
         await simulateWorkers(s3, testConfig.s3Bucket, sessionId, items, fn, chunkCount)
       },
@@ -181,7 +185,7 @@ describe('cleanup', () => {
     let capturedSessionId = ''
 
     vi.spyOn(session, '_launchWorkers').mockImplementation(
-      async (_ecs, _s3, sessionId, _uri, chunkCount) => {
+      async (_ecs, _ec2, _s3, sessionId, _uri, chunkCount) => {
         capturedSessionId = sessionId
         await simulateWorkers(s3, testConfig.s3Bucket, sessionId, items, fn, chunkCount)
       },
