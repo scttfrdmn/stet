@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `stet` passes flags after a command to burst-core unchanged: `stet setup --region us-west-2` ran `burst-core setup us-west-2`, and `--json` and other flags were dropped (#28)
+
 ## [0.1.0] - 2026-04-02
 
 ### Added
