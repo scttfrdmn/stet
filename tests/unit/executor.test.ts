@@ -140,3 +140,47 @@ describe('Executor', () => {
     })
   })
 })
+
+describe('empty input', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('map, mapTolerant and Pool.map return [] without loading config or calling AWS', async () => {
+    const { S3Client } = await import('@aws-sdk/client-s3')
+    const { ECSClient } = await import('@aws-sdk/client-ecs')
+    const { ECRClient } = await import('@aws-sdk/client-ecr')
+    const sends = [
+      vi.spyOn(S3Client.prototype, 'send'),
+      vi.spyOn(ECSClient.prototype, 'send'),
+      vi.spyOn(ECRClient.prototype, 'send'),
+    ]
+    const { Pool } = await import('../../src/pool.js')
+    const exec = new Executor()
+    expect(await exec.map((x: number) => x, [])).toEqual([])
+    expect(await exec.mapTolerant((x: number) => x, [])).toEqual([])
+    expect(await new Pool().map([], (x: number) => x)).toEqual([])
+    for (const s of sends) expect(s).not.toHaveBeenCalled()
+  })
+})
+
+describe('Pool', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('passes arch to the session', async () => {
+    const sessionModule = await import('../../src/session.js')
+    const runSpy = vi.spyOn(sessionModule.Session.prototype, 'run').mockResolvedValue([1])
+    vi.doMock('../../src/bundle.js', () => ({
+      bundleFunction: async () => ({ bundle: Buffer.from(''), hash: 'h', hasNativeModules: false }),
+    }))
+    vi.doMock('../../src/env.js', () => ({
+      resolveWorkerImage: async () => '123.dkr.ecr.us-east-1.amazonaws.com/burst-workers-typescript:base',
+    }))
+    const { Pool } = await import('../../src/pool.js')
+    await new Pool({ arch: 'arm64' }).map([1], (x: number) => x)
+    const session = runSpy.mock.instances[0] as unknown as { _arch: string }
+    expect(session._arch).toBe('arm64')
+  })
+})

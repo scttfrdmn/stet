@@ -1,0 +1,308 @@
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
+import { serialize } from 'node:v8'
+import { Session, DetachedSession, taskId, type SessionOptions } from '../../src/session.js'
+import { BurstPartialError, BurstTimeoutError } from '../../src/errors.js'
+import { encodeTaskFile } from '../../src/serialize.js'
+import type { Config } from '../../src/config.js'
+import { installFakeAws, type FakeAws } from './helpers/fake-aws.js'
+
+function makeConfig(): Config {
+  return {
+    region: 'us-east-1',
+    s3Bucket: 'burst-test',
+    ecsCluster: 'burst-cluster',
+    ecrBaseUri: '123.dkr.ecr.us-east-1.amazonaws.com',
+    executionRoleArn: 'arn:aws:iam::123:role/exec',
+    taskRoleArn: 'arn:aws:iam::123:role/task',
+    defaultCpu: 1,
+    defaultMemoryGb: 2,
+    defaultWorkers: 10,
+    maxCostPerJob: 10.0,
+    costAlertThreshold: 5.0,
+    backend: 'fargate',
+    spot: false,
+    fargateQuotaVcpu: 256,
+  }
+}
+
+function makeSession(overrides?: Partial<SessionOptions>): Session {
+  return new Session({
+    cfg: makeConfig(),
+    workers: 2,
+    cpu: 1,
+    memoryGb: 2,
+    timeout: 20,
+    pollIntervalMs: 5,
+    livenessIntervalMs: 20,
+    ...overrides,
+  } as SessionOptions)
+}
+
+const key = (sessionId: string, i: number, suffix: string) =>
+  `sessions/${sessionId}/tasks/${taskId(i)}.${suffix}`
+
+let fake: FakeAws
+let stderr: string[]
+
+beforeEach(() => {
+  fake = installFakeAws()
+  stderr = []
+  vi.spyOn(process.stderr, 'write').mockImplementation(((s: string) => {
+    stderr.push(String(s))
+    return true
+  }) as never)
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('Session.run with failed chunks', () => {
+  it('gives a failed chunk one error per item, at its items\' positions', async () => {
+    // 4 items, 2 chunks of 2. Chunk 0 fails as a whole, chunk 1 returns [30, null].
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      if (i === 0) {
+        fake.put(key(sessionId, 0, 'error'), 'boom')
+        fake.put(key(sessionId, 0, 'status'), 'failed')
+      } else {
+        fake.put(key(sessionId, 1, 'result'), serialize([30, null]))
+        fake.put(key(sessionId, 1, 'status'), 'done')
+      }
+    }
+    const err = await makeSession()
+      .run([1, 2, 3, 4], (x: unknown) => x, 'img', Buffer.from('b'))
+      .catch((e: unknown) => e)
+
+    expect(err).toBeInstanceOf(BurstPartialError)
+    const pe = err as BurstPartialError
+    expect(pe.results).toEqual([null, null, 30, null])
+    expect(pe.errors.map((e) => e?.message ?? null)).toEqual(['boom', 'boom', null, null])
+    expect(pe.failedCount).toBe(2)
+    expect(pe.successCount).toBe(2)
+  })
+
+  it('keeps the other items of a chunk when some of its items failed', async () => {
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      const payload =
+        i === 0
+          ? { results: [10, null], errors: [null, { name: 'TypeError', message: 'bad item' }] }
+          : { results: [30, 40], errors: [null, null] }
+      fake.put(key(sessionId, i, 'result'), serialize(payload))
+      fake.put(key(sessionId, i, 'status'), i === 0 ? 'failed' : 'done')
+    }
+    const err = (await makeSession()
+      .run([1, 2, 3, 4], (x: unknown) => x, 'img', Buffer.from('b'))
+      .catch((e: unknown) => e)) as BurstPartialError
+
+    expect(err).toBeInstanceOf(BurstPartialError)
+    expect(err.results).toEqual([10, null, 30, 40])
+    expect(err.errors[1]?.name).toBe('TypeError')
+    expect(err.errors[1]?.message).toBe('bad item')
+    expect(err.failedCount).toBe(1)
+    expect(err.successCount).toBe(3)
+  })
+
+  it('deletes the task objects and deregisters the task definition before throwing', async () => {
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      if (i === 0) {
+        fake.put(key(sessionId, 0, 'status'), 'failed')
+      } else {
+        fake.put(key(sessionId, 1, 'result'), serialize([3]))
+        fake.put(key(sessionId, 1, 'status'), 'done')
+      }
+    }
+    let sessionId = ''
+    const origOnRun = fake.onRunTask
+    fake.onRunTask = (ev) => {
+      sessionId = ev.sessionId
+      return origOnRun(ev)
+    }
+    await expect(
+      makeSession().run([1, 2], (x: unknown) => x, 'img', Buffer.from('b')),
+    ).rejects.toBeInstanceOf(BurstPartialError)
+
+    expect(fake.keys(`sessions/${sessionId}/`)).toEqual([`sessions/${sessionId}/manifest.json`])
+    expect(fake.callNames('ecs')).toContain('DeregisterTaskDefinition')
+    expect(stderr.join('')).toContain('Actual cost')
+  })
+})
+
+describe('Session.runTolerant', () => {
+  it('returns one entry per item, null where an item failed', async () => {
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      if (i === 0) {
+        fake.put(key(sessionId, 0, 'status'), 'failed')
+      } else {
+        fake.put(key(sessionId, 1, 'result'), serialize([3, 4]))
+        fake.put(key(sessionId, 1, 'status'), 'done')
+      }
+    }
+    const results = await makeSession().runTolerant([1, 2, 3, 4], (x: unknown) => x, 'img', Buffer.from('b'))
+    expect(results).toEqual([null, null, 3, 4])
+  })
+})
+
+describe('Session.run results', () => {
+  it('treats a legitimate null result as a success', async () => {
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      fake.put(key(sessionId, i, 'result'), serialize(i === 0 ? [null, 2] : [3, null]))
+      fake.put(key(sessionId, i, 'status'), 'done')
+    }
+    const results = await makeSession().run([1, 2, 3, 4], (x: unknown) => x, 'img', Buffer.from('b'))
+    expect(results).toEqual([null, 2, 3, null])
+    expect(fake.callNames('ecs')).toContain('DeregisterTaskDefinition')
+  })
+
+  it('returns [] for empty input without calling AWS', async () => {
+    const results = await makeSession().run([], (x: unknown) => x, 'img', Buffer.from('b'))
+    expect(results).toEqual([])
+    expect(fake.calls).toEqual([])
+  })
+})
+
+describe('Session.run timeout', () => {
+  it('reports the chunk counts seen before the timeout', async () => {
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      if (i < 2) {
+        fake.put(key(sessionId, i, 'result'), serialize([i]))
+        fake.put(key(sessionId, i, 'status'), 'done')
+      }
+    }
+    const err = (await makeSession({ workers: 3, timeout: 0.2 })
+      .run([1, 2, 3], (x: unknown) => x, 'img', Buffer.from('b'))
+      .catch((e: unknown) => e)) as BurstTimeoutError
+
+    expect(err).toBeInstanceOf(BurstTimeoutError)
+    expect(err.status.tasksTotal).toBe(3)
+    expect(err.status.tasksComplete).toBe(2)
+    expect(err.status.tasksFailed).toBe(0)
+    expect(err.status.workersActive).toBe(1)
+  })
+})
+
+describe('Session.run liveness', () => {
+  it('fails a chunk whose ECS task stopped without writing a status', async () => {
+    fake.onRunTask = ({ task }) => {
+      task.lastStatus = 'STOPPED'
+      task.stopCode = 'TaskFailedToStart'
+      task.containers = [{ reason: 'CannotPullContainerError: pull access denied' }]
+    }
+    const err = (await makeSession({ workers: 1, timeout: 5 })
+      .run([1, 2], (x: unknown) => x, 'img', Buffer.from('b'))
+      .catch((e: unknown) => e)) as BurstPartialError
+
+    expect(err).toBeInstanceOf(BurstPartialError)
+    expect(err.errors.map((e) => e?.message)).toEqual([
+      'ECS task stopped: CannotPullContainerError: pull access denied',
+      'ECS task stopped: CannotPullContainerError: pull access denied',
+    ])
+  })
+
+  it('includes the exit code and falls back to the stopped reason', async () => {
+    fake.onRunTask = ({ task }) => {
+      task.lastStatus = 'STOPPED'
+      task.stoppedReason = 'Essential container in task exited'
+      task.containers = [{ exitCode: 137 }]
+    }
+    const err = (await makeSession({ workers: 1, timeout: 5 })
+      .run([1], (x: unknown) => x, 'img', Buffer.from('b'))
+      .catch((e: unknown) => e)) as BurstPartialError
+    expect(err.errors[0]?.message).toBe('ECS task stopped: Essential container in task exited (exit 137)')
+  })
+
+  it('leaves a running task alone', async () => {
+    let sessionId = ''
+    fake.onRunTask = (ev) => {
+      sessionId = ev.sessionId
+      ev.task.lastStatus = 'RUNNING'
+      setTimeout(() => {
+        fake.put(key(ev.sessionId, 0, 'result'), serialize([7]))
+        fake.put(key(ev.sessionId, 0, 'status'), 'done')
+      }, 100)
+    }
+    const results = await makeSession({ workers: 1 }).run([1], (x: unknown) => x, 'img', Buffer.from('b'))
+    expect(results).toEqual([7])
+    expect(sessionId).not.toBe('')
+    expect(fake.callNames('ecs')).toContain('DescribeTasks')
+  })
+
+  it('warns once and keeps polling when ECS cannot be queried', async () => {
+    fake.ecsListError = Object.assign(new Error('not authorized to perform ecs:ListTasks'), {
+      name: 'AccessDeniedException',
+    })
+    fake.onRunTask = (ev) => {
+      setTimeout(() => {
+        fake.put(key(ev.sessionId, 0, 'result'), serialize([1]))
+        fake.put(key(ev.sessionId, 0, 'status'), 'done')
+      }, 150)
+    }
+    await makeSession({ workers: 1 }).run([1], (x: unknown) => x, 'img', Buffer.from('b'))
+    const warnings = stderr.filter((s) => s.includes('Cannot check ECS task state'))
+    expect(warnings).toHaveLength(1)
+  })
+})
+
+describe('Session.run abort', () => {
+  it('rejects with signal.reason as soon as the signal aborts', async () => {
+    const ac = new AbortController()
+    fake.onRunTask = () => {
+      setTimeout(() => ac.abort(), 20)
+    }
+    const started = Date.now()
+    const err = await makeSession({ workers: 1, pollIntervalMs: 10_000 })
+      .run([1], (x: unknown) => x, 'img', Buffer.from('b'), ac.signal)
+      .catch((e: unknown) => e)
+    expect(err).toBe(ac.signal.reason)
+    expect((err as Error).name).toBe('AbortError')
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(stderr.join('')).toMatch(/session ts-\d{8}-[0-9a-f]{8}/)
+  })
+})
+
+describe('Session.run costAlert', () => {
+  it('prints the alert once', async () => {
+    fake.onRunTask = (ev) => {
+      setTimeout(() => {
+        fake.put(key(ev.sessionId, 0, 'result'), serialize([1]))
+        fake.put(key(ev.sessionId, 0, 'status'), 'done')
+      }, 100)
+    }
+    await makeSession({ workers: 1, costAlert: 0 }).run([1], (x: unknown) => x, 'img', Buffer.from('b'))
+    const alerts = stderr.filter((s) => s.includes('⚠') && s.toLowerCase().includes('alert'))
+    expect(alerts).toHaveLength(1)
+  })
+})
+
+describe('DetachedSession.collect', () => {
+  it('assembles per item, sizing failed chunks from their task files', async () => {
+    const cfg = makeConfig()
+    const sid = 'ts-20260315-aabbccdd'
+    fake.put(
+      `sessions/${sid}/manifest.json`,
+      JSON.stringify({ session_id: sid, status: 'running', tasks_total: 2, chunk_count: 2, cpu: 1, memory_gb: 2 }),
+    )
+    fake.put(key(sid, 0, 'task'), encodeTaskFile(Buffer.from('b'), [1, 2, 3]))
+    fake.put(key(sid, 0, 'status'), 'failed')
+    fake.put(key(sid, 0, 'error'), 'worker crashed')
+    fake.put(key(sid, 1, 'task'), encodeTaskFile(Buffer.from('b'), [4]))
+    fake.put(key(sid, 1, 'result'), serialize([40]))
+    fake.put(key(sid, 1, 'status'), 'done')
+
+    const ds = new DetachedSession({ sessionId: sid, cfg })
+    const err = (await ds.collect(5).catch((e: unknown) => e)) as BurstPartialError
+    expect(err).toBeInstanceOf(BurstPartialError)
+    expect(err.results).toEqual([null, null, null, 40])
+    expect(err.errors.map((e) => e?.message ?? null)).toEqual([
+      'worker crashed',
+      'worker crashed',
+      'worker crashed',
+      null,
+    ])
+  })
+})

@@ -42,6 +42,18 @@ const results = await map([1, 2, 3, 4, 5], x => x * x, {
 // [1, 4, 9, 16, 25]
 ```
 
+### `mapTolerant()` — keep going when items fail
+
+```typescript
+import { mapTolerant } from 'stet'
+
+const results = await mapTolerant(items, fn, { workers: 10 })
+// one entry per item, in order; null where the item failed
+```
+
+`map()` throws `BurstPartialError` instead; its `.results` and `.errors` also
+have one entry per item (`errors[i]` is `null` where item `i` succeeded).
+
 ### `Pool` — reuse image and bundle
 
 ```typescript
@@ -86,9 +98,9 @@ await ds.cleanup()
 | `spot` | `boolean` | `false` | Use Spot capacity |
 | `maxCost` | `number` | — | Abort if estimated cost exceeds limit ($) |
 | `costAlert` | `number` | — | Print warning when cost approaches threshold |
-| `timeout` | `number` | — | Timeout in seconds |
+| `timeout` | `number` | — | Seconds to wait for the workers; then `BurstTimeoutError`. The workers keep running; pass its `sessionId` to `attach()` to collect later |
 | `region` | `string` | config region | AWS region override |
-| `signal` | `AbortSignal` | — | Cancellation signal |
+| `signal` | `AbortSignal` | — | Stops waiting and rejects with `signal.reason`; the workers keep running |
 
 ## Setup
 
@@ -105,13 +117,22 @@ stet setup
 ```typescript
 import {
   BurstError,
-  BurstPartialError,   // some tasks failed — .results, .errors
+  BurstPartialError,   // some items failed — .results, .errors (one entry per item)
   BurstQuotaError,     // Fargate vCPU quota exceeded
   BurstCostLimitError, // estimated cost > maxCost
   BurstTimeoutError,   // timeout expired
   BurstSetupError,     // AWS infrastructure not configured
 } from 'stet'
 ```
+
+## Failed workers
+
+A worker whose ECS task stops without reporting (out of memory, image pull
+failure, crash) fails its items with the reason ECS gives, for example
+`ECS task stopped: OutOfMemoryError: Container killed due to memory usage (exit 137)`,
+instead of leaving `map()` waiting. stet checks this every 15 seconds with
+`ecs:ListTasks` and `ecs:DescribeTasks`; without those permissions it warns
+once and relies on the status files and `timeout`.
 
 ## Native Module Support
 

@@ -6,11 +6,14 @@ import {
 	EC2Client,
 } from "@aws-sdk/client-ec2";
 import {
+	DeregisterTaskDefinitionCommand,
 	DescribeTasksCommand,
+	type DesiredStatus,
 	ECSClient,
+	ListTasksCommand,
 	RegisterTaskDefinitionCommand,
 	RunTaskCommand,
-	StopTaskCommand,
+	type Task,
 } from "@aws-sdk/client-ecs";
 import {
 	DeleteObjectsCommand,
@@ -40,7 +43,17 @@ import {
 	BurstQuotaError,
 	BurstTimeoutError,
 } from "./errors.js";
-import { decodeResult, encodeTaskFile } from "./serialize.js";
+import {
+	type ItemError,
+	decodeResultPayload,
+	decodeTaskFile,
+	encodeTaskFile,
+} from "./serialize.js";
+
+/** How often the client reads the task status files. */
+const STATUS_POLL_MS = 2000;
+/** How often the client asks ECS whether unfinished tasks' workers are alive. */
+const LIVENESS_CHECK_MS = 15000;
 
 export interface SessionStatus {
 	sessionId: string;
@@ -116,7 +129,11 @@ function s3Client(cfg: Config): S3Client {
 }
 
 function ecsClient(cfg: Config): ECSClient {
-	return new ECSClient({ region: cfg.region });
+	const endpointUrl = process.env.AWS_ENDPOINT_URL;
+	return new ECSClient({
+		region: cfg.region,
+		...(endpointUrl ? { endpoint: endpointUrl } : {}),
+	});
 }
 
 function ec2Client(cfg: Config): EC2Client {
@@ -148,21 +165,154 @@ async function s3Put(
 	await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: buf }));
 }
 
-async function s3GetText(
+function isNotFound(err: unknown): boolean {
+	const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+	return (
+		e?.name === "NoSuchKey" ||
+		e?.name === "NotFound" ||
+		e?.$metadata?.httpStatusCode === 404
+	);
+}
+
+/** Like s3Get, but null if the object does not exist. */
+async function s3GetIfExists(
 	s3: S3Client,
 	bucket: string,
 	key: string,
-): Promise<string | null> {
+): Promise<Buffer | null> {
 	try {
-		const buf = await s3Get(s3, bucket, key);
-		return buf.toString("utf-8").trim();
-	} catch {
-		return null;
+		return await s3Get(s3, bucket, key);
+	} catch (err) {
+		if (isNotFound(err)) return null;
+		throw err;
 	}
 }
 
 function taskKey(sessionId: string, index: number, suffix: string): string {
 	return `sessions/${sessionId}/tasks/${taskId(index)}.${suffix}`;
+}
+
+function stderrLine(msg: string): void {
+	process.stderr.write(`${msg}\n`);
+}
+
+/** Task status values that mean the worker has finished. */
+function isTerminalStatus(status: string): boolean {
+	// "partial" is not one of the contract's values, but aji writes it for a
+	// task with some failed items, so treat it as finished if it appears.
+	return status === "done" || status === "failed" || status === "partial";
+}
+
+function countStatuses(statuses: string[]): { done: number; failed: number } {
+	let done = 0;
+	let failed = 0;
+	for (const s of statuses) {
+		if (s === "done") done++;
+		else if (s === "failed" || s === "partial") failed++;
+	}
+	return { done, failed };
+}
+
+/** Resolves after ms, or rejects with signal.reason as soon as it aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason);
+			return;
+		}
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal?.reason);
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function toError(e: ItemError | null): Error | null {
+	if (!e) return null;
+	const err = new Error(e.message);
+	err.name = e.name;
+	if (e.stack) err.stack = e.stack;
+	return err;
+}
+
+interface SessionTask {
+	burstTaskId: string;
+	lastStatus: string;
+	stopCode?: string;
+	stoppedReason?: string;
+	containers: { reason?: string; exitCode?: number }[];
+}
+
+function sessionTaskFrom(t: Task): SessionTask {
+	let burstTaskId = "";
+	for (const co of t.overrides?.containerOverrides ?? []) {
+		for (const kv of co.environment ?? []) {
+			if (kv.name === "BURST_TASK_ID") burstTaskId = kv.value ?? "";
+		}
+	}
+	return {
+		burstTaskId,
+		lastStatus: t.lastStatus ?? "",
+		stopCode: t.stopCode,
+		stoppedReason: t.stoppedReason,
+		containers: (t.containers ?? []).map((c) => ({
+			reason: c.reason,
+			exitCode: c.exitCode,
+		})),
+	};
+}
+
+/**
+ * The session's ECS tasks (desired status RUNNING or STOPPED), found by the
+ * session's task definition family. ECS keeps stopped tasks for about an
+ * hour, so older ones are not returned.
+ */
+async function listSessionTasks(
+	ecs: ECSClient,
+	cluster: string,
+	sessionId: string,
+): Promise<SessionTask[]> {
+	const family = `burst-${sessionId}`;
+	const arns = new Set<string>();
+	for (const desiredStatus of ["RUNNING", "STOPPED"] as DesiredStatus[]) {
+		let nextToken: string | undefined;
+		do {
+			const out = await ecs.send(
+				new ListTasksCommand({ cluster, family, desiredStatus, nextToken }),
+			);
+			for (const arn of out.taskArns ?? []) arns.add(arn);
+			nextToken = out.nextToken;
+		} while (nextToken);
+	}
+	const all = [...arns];
+	const tasks: SessionTask[] = [];
+	for (let i = 0; i < all.length; i += 100) {
+		const out = await ecs.send(
+			new DescribeTasksCommand({ cluster, tasks: all.slice(i, i + 100) }),
+		);
+		for (const t of out.tasks ?? []) tasks.push(sessionTaskFrom(t));
+	}
+	return tasks;
+}
+
+/** e.g. "ECS task stopped: OutOfMemoryError: Container killed (exit 137)" */
+function stoppedTaskReason(t: SessionTask): string {
+	let detail = "";
+	let exitCode: number | undefined;
+	for (const c of t.containers) {
+		if (!detail && c.reason) detail = c.reason;
+		if (exitCode === undefined && c.exitCode !== undefined) {
+			exitCode = c.exitCode;
+		}
+	}
+	detail = detail || t.stoppedReason || t.stopCode || "no reason reported";
+	const suffix = exitCode !== undefined ? ` (exit ${exitCode})` : "";
+	return `ECS task stopped: ${detail}${suffix}`;
 }
 
 export interface SessionOptions {
@@ -177,6 +327,10 @@ export interface SessionOptions {
 	timeout?: number;
 	/** CPU architecture for ECS task ("amd64" or "arm64"). Defaults to "amd64". */
 	arch?: string;
+	/** @internal Status poll interval; tests shorten it. */
+	pollIntervalMs?: number;
+	/** @internal ECS liveness check interval; tests shorten it. */
+	livenessIntervalMs?: number;
 }
 
 export class Session {
@@ -190,6 +344,8 @@ export class Session {
 	private readonly _costAlert?: number;
 	private readonly _timeout?: number;
 	private readonly _arch: string;
+	private readonly _pollIntervalMs: number;
+	private readonly _livenessIntervalMs: number;
 
 	constructor(options: SessionOptions) {
 		this._cfg = options.cfg;
@@ -202,6 +358,8 @@ export class Session {
 		this._costAlert = options.costAlert;
 		this._timeout = options.timeout;
 		this._arch = options.arch ?? "amd64";
+		this._pollIntervalMs = options.pollIntervalMs ?? STATUS_POLL_MS;
+		this._livenessIntervalMs = options.livenessIntervalMs ?? LIVENESS_CHECK_MS;
 	}
 
 	async runTolerant<T, U>(
@@ -235,6 +393,9 @@ export class Session {
 		bundle: Buffer,
 		signal?: AbortSignal,
 	): Promise<unknown[]> {
+		if (items.length === 0) return [];
+		signal?.throwIfAborted();
+
 		// Cost limit check BEFORE any AWS calls
 		const ratePerHour = estimateCostPerHour(
 			this._cpu,
@@ -328,28 +489,52 @@ export class Session {
 		);
 
 		// Step 3: Launch ECS workers
-		await this._launchWorkers(ecs, ec2, s3, sessionId, imageUri, chunkCount);
+		const taskDefArn = await this._launchWorkers(
+			ecs,
+			ec2,
+			s3,
+			sessionId,
+			imageUri,
+			chunkCount,
+		);
 		printSubmitted(chunkCount);
 
-		// Step 4: Poll until done
+		// Step 4: Poll until every chunk is done or failed
 		const startTime = Date.now();
 		const deadline =
 			this._timeout !== undefined
 				? startTime + this._timeout * 1000
 				: undefined;
 
-		await this._pollUntilDone(
+		try {
+			await this._pollUntilDone(
+				s3,
+				sessionId,
+				chunkCount,
+				startTime,
+				deadline,
+				ratePerHour,
+				signal,
+				ecs,
+			);
+		} catch (err) {
+			// Timeout or abort: the workers keep running and the session can
+			// still be collected, so leave its objects and task definition.
+			if (signal?.aborted) {
+				stderrLine(
+					`⚠ Aborted while waiting for session ${sessionId}; its workers keep running. Reattach with attach("${sessionId}").`,
+				);
+			}
+			throw err;
+		}
+
+		// Step 5: Collect results, one result or error per item
+		const { results, errors } = await this._collectResults(
 			s3,
 			sessionId,
 			chunkCount,
-			startTime,
-			deadline,
-			ratePerHour,
-			signal,
+			chunks.map((c) => c.length),
 		);
-
-		// Step 5: Collect results
-		const results = await this._downloadResults(s3, sessionId, chunkCount);
 
 		const elapsed = (Date.now() - startTime) / 1000;
 		printCompleted(`${elapsed.toFixed(1)}s`);
@@ -361,9 +546,25 @@ export class Session {
 		);
 		printActualCost(actualCost);
 
-		// Step 6: Cleanup
-		await this._cleanupTasks(s3, sessionId, chunkCount);
+		// Step 6: Cleanup (keep the manifest), also when items failed
+		await this._cleanupTasks(s3, sessionId, chunkCount).catch((err) =>
+			stderrLine(`⚠ Could not delete task objects of ${sessionId}: ${err}`),
+		);
+		if (taskDefArn) {
+			await ecs
+				.send(
+					new DeregisterTaskDefinitionCommand({ taskDefinition: taskDefArn }),
+				)
+				.catch((err) =>
+					stderrLine(
+						`⚠ Could not deregister task definition ${taskDefArn}: ${err}`,
+					),
+				);
+		}
 
+		if (errors.some((e) => e !== null)) {
+			throw new BurstPartialError(results, errors);
+		}
 		return results;
 	}
 
@@ -374,7 +575,7 @@ export class Session {
 		sessionId: string,
 		imageUri: string,
 		chunkCount: number,
-	): Promise<void> {
+	): Promise<string | undefined> {
 		// Register a task definition with logging and arch support
 		const family = `burst-${sessionId}`;
 		const cpuArch = this._arch === "arm64" ? "ARM64" : "X86_64";
@@ -447,11 +648,12 @@ export class Session {
 		// Launch one task per chunk with per-task env overrides
 		for (let i = 0; i < chunkCount; i++) {
 			const tid = taskId(i);
-			await ecs.send(
+			const out = await ecs.send(
 				new RunTaskCommand({
 					cluster: this._cfg.ecsCluster,
 					taskDefinition: taskDefArn,
 					launchType: this._backend === "fargate" ? "FARGATE" : "EC2",
+					startedBy: sessionId,
 					overrides: {
 						containerOverrides: [
 							{
@@ -476,9 +678,36 @@ export class Session {
 							: undefined,
 				}),
 			);
+			if (!out.tasks?.length) {
+				// No task was started, so no worker will ever report: fail the
+				// chunk now instead of waiting for it.
+				const f = out.failures?.[0];
+				const reason = [f?.reason, f?.detail].filter(Boolean).join(": ");
+				await s3Put(
+					s3,
+					this._cfg.s3Bucket,
+					taskKey(sessionId, i, "error"),
+					`ECS RunTask failed: ${reason || "no task started"}`,
+				);
+				await s3Put(
+					s3,
+					this._cfg.s3Bucket,
+					taskKey(sessionId, i, "status"),
+					"failed",
+				);
+			}
 		}
+		return taskDefArn;
 	}
 
+	/**
+	 * Polls the chunks' status files until every chunk is done or failed and
+	 * returns the final statuses. With an ECS client it also checks, every
+	 * livenessIntervalMs, whether the worker of an unfinished chunk has stopped
+	 * without reporting, and if so marks the chunk failed with the stop reason.
+	 *
+	 * Throws BurstTimeoutError at the deadline and signal.reason on abort.
+	 */
 	async _pollUntilDone(
 		s3: S3Client,
 		sessionId: string,
@@ -487,147 +716,215 @@ export class Session {
 		deadline: number | undefined,
 		ratePerHour: number,
 		signal?: AbortSignal,
-	): Promise<void> {
-		return new Promise((resolve, reject) => {
-			const interval = setInterval(async () => {
-				if (signal?.aborted) {
-					clearInterval(interval);
-					reject(new Error("Aborted"));
-					return;
-				}
+		ecs?: ECSClient,
+	): Promise<string[]> {
+		const statuses: string[] = Array.from({ length: chunkCount }, () => "");
+		const liveness = { last: Date.now(), warned: false };
+		let alerted = false;
 
-				const now = Date.now();
-				if (deadline !== undefined && now >= deadline) {
-					clearInterval(interval);
-					const elapsedSeconds = (now - startTime) / 1000;
-					const status: SessionStatus = {
-						sessionId,
-						status: "running",
-						tasksTotal: chunkCount,
-						tasksComplete: 0,
-						tasksFailed: 0,
-						workersActive: 0,
-						elapsedSeconds,
-						costActual: 0,
-						costEstimatePerHour: ratePerHour,
-					};
-					reject(
-						new BurstTimeoutError(
-							sessionId,
-							(deadline - startTime) / 1000,
-							status,
-						),
-					);
-					return;
-				}
+		for (;;) {
+			signal?.throwIfAborted();
+			await this._refreshStatuses(s3, sessionId, statuses);
+			if (
+				ecs &&
+				!statuses.every(isTerminalStatus) &&
+				Date.now() - liveness.last >= this._livenessIntervalMs
+			) {
+				await this._checkLiveness(ecs, s3, sessionId, statuses, liveness);
+				liveness.last = Date.now();
+			}
 
-				try {
-					const { done, failed } = await this._countStatuses(
-						s3,
-						sessionId,
-						chunkCount,
-					);
-					const elapsed = (now - startTime) / 1000;
-					const elapsedStr = `${elapsed.toFixed(1)}s`;
+			const now = Date.now();
+			const elapsed = (now - startTime) / 1000;
+			const { done, failed } = countStatuses(statuses);
 
-					if (this._costAlert !== undefined) {
-						const costSoFar = estimateCost(
-							this._cpu,
-							this._memoryGb,
-							chunkCount,
-							elapsed / 3600,
-						);
-						if (costSoFar >= this._costAlert) {
-							printCostAlert(this._costAlert);
-						}
-					}
-
-					printProgress(done + failed, chunkCount, elapsedStr);
-
-					if (done + failed >= chunkCount) {
-						clearInterval(interval);
-						if (failed > 0) {
-							// Collect partial results for error
-							const results = await this._downloadResultsPartial(
-								s3,
-								sessionId,
-								chunkCount,
-							);
-							const errors: (Error | null)[] = results.map((r, i) =>
-								r === null ? new Error(`Task ${i} failed`) : null,
-							);
-							reject(new BurstPartialError(results, errors));
-						} else {
-							resolve();
-						}
-					}
-				} catch (err) {
-					if (err instanceof BurstPartialError) {
-						reject(err);
-					}
-					// Ignore transient S3 errors during polling
-				}
-			}, 2000);
-		});
-	}
-
-	async _countStatuses(
-		s3: S3Client,
-		sessionId: string,
-		chunkCount: number,
-	): Promise<{ done: number; failed: number }> {
-		let done = 0;
-		let failed = 0;
-		const statuses = await Promise.all(
-			Array.from({ length: chunkCount }, (_, i) =>
-				s3GetText(s3, this._cfg.s3Bucket, taskKey(sessionId, i, "status")),
-			),
-		);
-		for (const status of statuses) {
-			if (status === "done") done++;
-			else if (status === "failed") failed++;
-		}
-		return { done, failed };
-	}
-
-	private async _downloadResults(
-		s3: S3Client,
-		sessionId: string,
-		chunkCount: number,
-	): Promise<unknown[]> {
-		const chunks = await Promise.all(
-			Array.from({ length: chunkCount }, async (_, i) => {
-				const buf = await s3Get(
-					s3,
-					this._cfg.s3Bucket,
-					taskKey(sessionId, i, "result"),
+			if (this._costAlert !== undefined && !alerted) {
+				const costSoFar = estimateCost(
+					this._cpu,
+					this._memoryGb,
+					chunkCount,
+					elapsed / 3600,
 				);
-				return decodeResult(buf);
+				if (costSoFar >= this._costAlert) {
+					printCostAlert(this._costAlert);
+					alerted = true;
+				}
+			}
+
+			printProgress(done + failed, chunkCount, `${elapsed.toFixed(1)}s`);
+
+			if (done + failed >= chunkCount) return statuses;
+
+			if (deadline !== undefined && now >= deadline) {
+				const status: SessionStatus = {
+					sessionId,
+					status: "running",
+					tasksTotal: chunkCount,
+					tasksComplete: done,
+					tasksFailed: failed,
+					workersActive: chunkCount - done - failed,
+					elapsedSeconds: elapsed,
+					costActual: 0,
+					costEstimatePerHour: ratePerHour,
+				};
+				throw new BurstTimeoutError(
+					sessionId,
+					(deadline - startTime) / 1000,
+					status,
+				);
+			}
+
+			let wait = this._pollIntervalMs;
+			if (deadline !== undefined) {
+				wait = Math.max(0, Math.min(wait, deadline - Date.now()));
+			}
+			await sleep(wait, signal);
+		}
+	}
+
+	/** Re-reads the status of every unfinished chunk; read errors leave it unfinished. */
+	private async _refreshStatuses(
+		s3: S3Client,
+		sessionId: string,
+		statuses: string[],
+	): Promise<void> {
+		await Promise.all(
+			statuses.map(async (current, i) => {
+				if (isTerminalStatus(current)) return;
+				try {
+					const buf = await s3GetIfExists(
+						s3,
+						this._cfg.s3Bucket,
+						taskKey(sessionId, i, "status"),
+					);
+					if (buf) statuses[i] = buf.toString("utf-8").trim();
+				} catch {
+					// Transient S3 error: try again at the next poll
+				}
 			}),
 		);
-		return chunks.flat();
 	}
 
-	private async _downloadResultsPartial(
+	/**
+	 * Marks every unfinished chunk whose ECS task has stopped as failed,
+	 * writing the stop reason as its `.error`. If ECS cannot be queried (for
+	 * example no ecs:ListTasks permission), warns once and leaves the chunks
+	 * to the status files and the timeout.
+	 */
+	private async _checkLiveness(
+		ecs: ECSClient,
+		s3: S3Client,
+		sessionId: string,
+		statuses: string[],
+		state: { warned: boolean },
+	): Promise<void> {
+		let tasks: SessionTask[];
+		try {
+			tasks = await listSessionTasks(ecs, this._cfg.ecsCluster, sessionId);
+		} catch (err) {
+			if (!state.warned) {
+				const msg = err instanceof Error ? err.message : String(err);
+				stderrLine(
+					`⚠ Cannot check ECS task state (${msg}); waiting on S3 status files only`,
+				);
+				state.warned = true;
+			}
+			return;
+		}
+		const byTaskId = new Map<string, SessionTask[]>();
+		for (const t of tasks) {
+			if (!t.burstTaskId) continue;
+			const list = byTaskId.get(t.burstTaskId) ?? [];
+			list.push(t);
+			byTaskId.set(t.burstTaskId, list);
+		}
+
+		const bucket = this._cfg.s3Bucket;
+		for (let i = 0; i < statuses.length; i++) {
+			if (isTerminalStatus(statuses[i])) continue;
+			const ts = byTaskId.get(taskId(i));
+			if (!ts?.length || ts.some((t) => t.lastStatus !== "STOPPED")) continue;
+			try {
+				// The worker may have written its status just before it exited.
+				const current = await s3GetIfExists(
+					s3,
+					bucket,
+					taskKey(sessionId, i, "status"),
+				);
+				const text = current?.toString("utf-8").trim() ?? "";
+				if (isTerminalStatus(text)) {
+					statuses[i] = text;
+					continue;
+				}
+				await s3Put(
+					s3,
+					bucket,
+					taskKey(sessionId, i, "error"),
+					stoppedTaskReason(ts[ts.length - 1]),
+				);
+				await s3Put(s3, bucket, taskKey(sessionId, i, "status"), "failed");
+				statuses[i] = "failed";
+			} catch {
+				// Cannot tell or cannot write: try again at the next check
+			}
+		}
+	}
+
+	/**
+	 * Downloads every chunk's outcome and flattens it to one result and one
+	 * error per item, in item order. A chunk that failed as a whole (no
+	 * `.result`) contributes one error per item carrying its `.error` text.
+	 * chunkSizes gives the item count of each chunk; without it the count is
+	 * read from the chunk's `.task` object.
+	 */
+	async _collectResults(
 		s3: S3Client,
 		sessionId: string,
 		chunkCount: number,
-	): Promise<(unknown | null)[]> {
-		const results: (unknown | null)[] = [];
-		for (let i = 0; i < chunkCount; i++) {
-			try {
-				const buf = await s3Get(
+		chunkSizes?: number[],
+	): Promise<{ results: unknown[]; errors: (Error | null)[] }> {
+		const bucket = this._cfg.s3Bucket;
+		const chunks = await Promise.all(
+			Array.from({ length: chunkCount }, async (_, i) => {
+				const resultBuf = await s3GetIfExists(
 					s3,
-					this._cfg.s3Bucket,
+					bucket,
 					taskKey(sessionId, i, "result"),
 				);
-				const items = decodeResult(buf);
-				results.push(...items);
-			} catch {
-				results.push(null);
-			}
-		}
-		return results;
+				if (resultBuf) {
+					const p = decodeResultPayload(resultBuf);
+					return { results: p.results, errors: p.errors.map(toError) };
+				}
+				const text = async (suffix: string) =>
+					(await s3GetIfExists(s3, bucket, taskKey(sessionId, i, suffix)))
+						?.toString("utf-8")
+						.trim() ?? "";
+				const status = await text("status");
+				if (status !== "failed" && status !== "partial") {
+					throw new Error(
+						`Result of ${taskId(i)} in session ${sessionId} is missing (status: ${status || "none"})`,
+					);
+				}
+				const errText = (await text("error")) || "task failed";
+				let n = chunkSizes?.[i];
+				if (n === undefined) {
+					const taskBuf = await s3Get(
+						s3,
+						bucket,
+						taskKey(sessionId, i, "task"),
+					);
+					n = decodeTaskFile(taskBuf).items.length;
+				}
+				return {
+					results: Array.from({ length: n }, () => null as unknown),
+					errors: Array.from({ length: n }, () => new Error(errText)),
+				};
+			}),
+		);
+		return {
+			results: chunks.flatMap((c) => c.results),
+			errors: chunks.flatMap((c) => c.errors),
+		};
 	}
 
 	async _cleanupTasks(
@@ -688,26 +985,28 @@ export class DetachedSession {
 		};
 	}
 
+	/**
+	 * Waits for the session's chunks (with the same ECS liveness checks as
+	 * map) and returns one result per item, in item order. Throws
+	 * BurstPartialError if any item failed and BurstTimeoutError after
+	 * `timeout` seconds.
+	 */
 	async collect(timeout?: number, signal?: AbortSignal): Promise<unknown[]> {
-		const manifest = await this.status();
-		const chunkCount = (manifest as unknown as Record<string, unknown>)
-			.tasksTotal as number;
-
-		// Re-read manifest for chunk_count
 		const s3 = s3Client(this._cfg);
 		const buf = await s3Get(
 			s3,
 			this._cfg.s3Bucket,
 			`sessions/${this.sessionId}/manifest.json`,
 		);
-		const rawManifest = JSON.parse(buf.toString("utf-8")) as Record<
+		const manifest = JSON.parse(buf.toString("utf-8")) as Record<
 			string,
 			unknown
 		>;
 		const totalChunks =
-			(rawManifest.chunk_count as number | undefined) ?? manifest.tasksTotal;
+			(manifest.chunk_count as number | undefined) ??
+			(manifest.tasks_total as number);
+		const ratePerHour = (manifest.cost_estimate_per_hour as number) ?? 0;
 
-		const ratePerHour = manifest.costEstimatePerHour;
 		const startTime = Date.now();
 		const deadline =
 			timeout !== undefined ? startTime + timeout * 1000 : undefined;
@@ -715,8 +1014,8 @@ export class DetachedSession {
 		const sess = new Session({
 			cfg: this._cfg,
 			workers: totalChunks,
-			cpu: (rawManifest.cpu as number | undefined) ?? 1,
-			memoryGb: (rawManifest.memory_gb as number | undefined) ?? 1,
+			cpu: (manifest.cpu as number | undefined) ?? 1,
+			memoryGb: (manifest.memory_gb as number | undefined) ?? 1,
 			timeout,
 		});
 
@@ -728,16 +1027,18 @@ export class DetachedSession {
 			deadline,
 			ratePerHour,
 			signal,
+			ecsClient(this._cfg),
 		);
 
-		const chunks = await Promise.all(
-			Array.from({ length: totalChunks }, async (_, i) => {
-				const key = `sessions/${this.sessionId}/tasks/${taskId(i)}.result`;
-				const resultBuf = await s3Get(s3, this._cfg.s3Bucket, key);
-				return decodeResult(resultBuf);
-			}),
+		const { results, errors } = await sess._collectResults(
+			s3,
+			this.sessionId,
+			totalChunks,
 		);
-		return chunks.flat();
+		if (errors.some((e) => e !== null)) {
+			throw new BurstPartialError(results, errors);
+		}
+		return results;
 	}
 
 	async cleanup(): Promise<void> {
