@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `BurstPartialError.results`/`.errors` and `mapTolerant()` have one entry per input item again: a failed chunk contributes one error per item, carrying the worker's `.error` text, and a legitimate `null` result counts as a success (#23)
+- Workers run every item of a chunk and record per-item errors instead of failing the whole chunk on the first throw (#23)
+- A worker whose ECS task stops without writing a status (OOM, image pull failure, crash) now fails its chunk with the ECS stop reason instead of hanging `map()`; a `RunTask` that starts no task fails its chunk at launch (#25)
+- `BurstTimeoutError.status` reports the chunks done, failed and still running (#26)
+- Failed sessions now delete their task objects, and every session deregisters its ECS task definition (#27)
+- Aborting `signal` rejects with `signal.reason` as soon as it aborts, not at the next poll (#36)
+- The `costAlert` warning is printed once per session (#39)
+- `map([])` returns `[]` without any AWS call (#40)
+- `Pool` passes the `arch` option to its sessions (#38)
+
 ## [0.1.0] - 2026-04-02
 
 ### Added

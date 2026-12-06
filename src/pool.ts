@@ -19,6 +19,7 @@ export class Pool {
 		if (this._shutdown) {
 			throw new Error("Pool has been shut down");
 		}
+		if (items.length === 0) return [];
 
 		if (!this._cfg) {
 			const { loadConfig } = await import("./config.js");
@@ -61,6 +62,7 @@ export class Pool {
 			maxCost: this._options.maxCost,
 			costAlert: this._options.costAlert,
 			timeout: this._options.timeout,
+			arch: this._options.arch,
 		});
 
 		const results = await session.run(

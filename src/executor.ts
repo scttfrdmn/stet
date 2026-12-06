@@ -48,6 +48,7 @@ export class Executor {
 		if (this._shutdown) {
 			throw new Error("Executor has been shut down");
 		}
+		if (items.length === 0) return [];
 
 		const opts = { ...this._options, ...overrides };
 
@@ -111,6 +112,7 @@ export class Executor {
 		if (this._shutdown) {
 			throw new Error("Executor has been shut down");
 		}
+		if (items.length === 0) return [];
 
 		const opts = { ...this._options, ...overrides };
 

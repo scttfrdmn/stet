@@ -15,10 +15,16 @@ export class BurstPartialError extends BurstError {
 	readonly failedCount: number;
 	readonly successCount: number;
 
+	/**
+	 * `results` and `errors` have one entry per input item, in input order:
+	 * `errors[i]` is null where item i succeeded and `results[i]` is null where
+	 * it failed. A successful item may itself return null, so the counts come
+	 * from `errors`.
+	 */
 	constructor(results: (unknown | null)[], errors: (Error | null)[]) {
 		const failed = errors.filter((e) => e !== null).length;
-		const success = results.filter((r) => r !== null).length;
-		super(`${failed} of ${results.length} tasks failed`);
+		const success = errors.length - failed;
+		super(`${failed} of ${errors.length} items failed`);
 		this.results = results;
 		this.errors = errors;
 		this.failedCount = failed;
