@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Docs pages for https://burst-core.dev/stet/ (mkdocs.yml, docs/), and a workflow that triggers a site rebuild when they change
+- Docs pages for https://burst-core.dev/stet/ (mkdocs.yml, docs/)
 
 ## [0.1.0] - 2026-04-02
 
