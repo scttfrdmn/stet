@@ -7,13 +7,18 @@ Cloud bursting for TypeScript — AWS parallel map.
 ```typescript
 import { map } from 'stet'
 
-// Run 1000 items in parallel on Fargate — change one line
-const results = await map(items, x => expensiveCompute(x), { workers: 50 })
+// Run 1000 items in parallel on Fargate. expensiveCompute is exported from
+// ./compute.ts, which may import anything it needs.
+const results = await map(
+  items,
+  { module: new URL('./compute.ts', import.meta.url), export: 'expensiveCompute' },
+  { workers: 50 },
+)
 ```
 
 ## Key Innovation
 
-For pure TypeScript/JavaScript functions, `stet` uses **esbuild** to bundle your function and all its imports into a single CJS bundle. This bundle is embedded directly in the task file alongside your data — no per-job Docker build. One worker image per stet version and CPU architecture (`burst-workers-typescript:base-<hash>-<arch>`, built once by `stet setup`) runs every pure-JS job.
+For pure TypeScript/JavaScript functions, `stet` uses **esbuild** to bundle the module that exports your function, with all its imports, into a single ES module. This bundle is embedded directly in the task file alongside your data — no per-job Docker build. One worker image per stet version and CPU architecture (`burst-workers-typescript:base-<hash>-<arch>`, built once by `stet setup`) runs every pure-JS job.
 
 ## Requirements
 
@@ -43,6 +48,26 @@ const results = await map([1, 2, 3, 4, 5], x => x * x, {
 // [1, 4, 9, 16, 25]
 ```
 
+### Passing the function
+
+`map()` takes the function in one of two forms:
+
+- **A module reference**, `{ module, export }`: `module` is a `file:` URL
+  (`new URL('./work.ts', import.meta.url)` or `import.meta.url` itself) or an
+  absolute path, and `export` names the exported function (default
+  `"default"`). stet bundles that module with everything it imports, so the
+  function can use module-level constants, helpers and npm packages. TypeScript
+  cannot infer the result type from a reference; pass it as
+  `map<Item, Result>(...)`.
+- **A function value**, e.g. `x => x * x`. Only the function's source text is
+  shipped, so it must be self-contained: an outer variable, a helper or an
+  import it uses is a `ReferenceError` on the worker.
+
+The referenced module is imported on the worker to get the function, so its
+top-level code runs there. Keep worker functions in a module that does not
+call `map()` when imported; a `map()` call on a worker throws instead of
+starting a session.
+
 ### `mapTolerant()` — keep going when items fail
 
 ```typescript
@@ -60,6 +85,7 @@ have one entry per item (`errors[i]` is `null` where item `i` succeeded).
 ```typescript
 import { Pool } from 'stet'
 
+const processItem = { module: new URL('./work.ts', import.meta.url), export: 'processItem' }
 const pool = new Pool({ workers: 10 })
 const resultsA = await pool.map(itemsA, processItem)
 const resultsB = await pool.map(itemsB, processItem)  // reuses cached bundle

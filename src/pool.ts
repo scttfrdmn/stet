@@ -1,6 +1,15 @@
-import type { BundleResult } from "./bundle.js";
+import {
+	type BundleResult,
+	type FnRef,
+	type MapFn,
+	isFnRef,
+} from "./bundle.js";
 import type { Config } from "./config.js";
-import { type BurstOptions, parseMemoryGb } from "./executor.js";
+import {
+	type BurstOptions,
+	assertNotInWorker,
+	parseMemoryGb,
+} from "./executor.js";
 import { Session } from "./session.js";
 
 export class Pool {
@@ -9,16 +18,18 @@ export class Pool {
 	private _cfg: Config | null = null;
 	private _imageUri: string | null = null;
 	private _bundleResult: BundleResult | null = null;
-	private _lastFn: ((...args: unknown[]) => unknown) | null = null;
+	/** The function or module reference the cached bundle was built from. */
+	private _lastFn: unknown = null;
 
 	constructor(options?: BurstOptions) {
 		this._options = options ?? {};
 	}
 
-	async map<T, U>(items: T[], fn: (item: T) => Promise<U> | U): Promise<U[]> {
+	async map<T, U>(items: T[], fn: MapFn<T, U>): Promise<U[]> {
 		if (this._shutdown) {
 			throw new Error("Pool has been shut down");
 		}
+		assertNotInWorker();
 		if (items.length === 0) return [];
 
 		if (!this._cfg) {
@@ -36,12 +47,15 @@ export class Pool {
 			? parseMemoryGb(this._options.memory)
 			: cfg.defaultMemoryGb;
 
-		// Re-bundle only if fn changed
-		const fnCast = fn as (...args: unknown[]) => unknown;
-		if (!this._bundleResult || this._lastFn !== fnCast) {
+		// Re-bundle only if fn changed (a module reference compares by value)
+		const fnCast = fn as ((...args: unknown[]) => unknown) | FnRef;
+		const fnKey = isFnRef(fnCast)
+			? `${String(fnCast.module)}#${fnCast.export ?? "default"}`
+			: fnCast;
+		if (!this._bundleResult || this._lastFn !== fnKey) {
 			const { bundleFunction } = await import("./bundle.js");
 			this._bundleResult = await bundleFunction(fnCast);
-			this._lastFn = fnCast;
+			this._lastFn = fnKey;
 
 			// Invalidate image cache on new bundle
 			this._imageUri = null;
@@ -71,7 +85,7 @@ export class Pool {
 
 		const results = await session.run(
 			items as unknown[],
-			fnCast,
+			fnCast as (...args: unknown[]) => unknown,
 			this._imageUri,
 			this._bundleResult.bundle,
 			this._options.signal,

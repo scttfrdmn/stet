@@ -116,6 +116,20 @@ describe('dist/worker.cjs', () => {
     expect(exitCodes).toEqual([0, 0, 0])
   }, 60000)
 
+  it('runs a referenced module with its imports (ES module bundle)', async () => {
+    const { bundle } = await bundleFunction({
+      module: new URL('../fixtures/bundle/work.ts', import.meta.url),
+      export: 'score',
+    })
+    const session = new Session({ cfg, workers: 2, cpu: 1, memoryGb: 2, timeout: 60 })
+    vi.spyOn(session, '_launchWorkers').mockImplementation(async (_ecs, _ec2, _s3, sessionId, _uri, chunkCount) => {
+      for (let i = 0; i < chunkCount; i++) await runWorker(sessionId, taskId(i))
+      return undefined
+    })
+    const results = await session.run([1, 2, 255], (() => null) as never, 'img', bundle)
+    expect(results).toEqual(['3:01', '5:02', '511:ff'])
+  }, 60000)
+
   it('returns plain results when every item succeeds', async () => {
     const fn = async (s: string) => s.toUpperCase()
     const { bundle } = await bundleFunction(fn as (...args: unknown[]) => unknown)

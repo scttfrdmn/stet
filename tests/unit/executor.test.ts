@@ -170,10 +170,12 @@ describe('Pool', () => {
   })
 
   it('passes arch to the session', async () => {
+    vi.resetModules()
     const sessionModule = await import('../../src/session.js')
     const runSpy = vi.spyOn(sessionModule.Session.prototype, 'run').mockResolvedValue([1])
     vi.doMock('../../src/bundle.js', () => ({
       bundleFunction: async () => ({ bundle: Buffer.from(''), hash: 'h', hasNativeModules: false }),
+      isFnRef: () => false,
     }))
     vi.doMock('../../src/env.js', () => ({
       resolveWorkerImage: async () => '123.dkr.ecr.us-east-1.amazonaws.com/burst-workers-typescript:base',
