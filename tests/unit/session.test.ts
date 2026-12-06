@@ -119,6 +119,8 @@ describe('Session', () => {
 
     // Mock _launchWorkers so it doesn't call AWS
     vi.spyOn(session, '_launchWorkers').mockResolvedValue(undefined)
+    const { ServiceQuotasClient } = await import('@aws-sdk/client-service-quotas')
+    vi.spyOn(ServiceQuotasClient.prototype, 'send').mockResolvedValue({ Quota: { Value: 4000 } } as never)
 
     // Mock S3/ECS calls to do nothing (tasks never complete)
     const { S3Client } = await import('@aws-sdk/client-s3')

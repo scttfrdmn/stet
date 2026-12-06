@@ -118,11 +118,11 @@ await ds.cleanup()
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `workers` | `number` | config `defaultWorkers` | Number of Fargate workers |
+| `workers` | `number` | config `default_workers` | Number of Fargate workers. If the account's Fargate vCPU quota fits fewer, stet prints a warning and uses fewer |
 | `cpu` | `number` | config `defaultCpu` | vCPUs per worker |
 | `memory` | `string` | config default | Memory per worker (`"2GB"`, `"512MB"`) |
 | `backend` | `'fargate' \| 'ec2'` | `'fargate'` | Launch type |
-| `spot` | `boolean` | `false` | Use Spot capacity |
+| `spot` | `boolean` | config `spot` | Run on Fargate Spot (`FARGATE_SPOT` capacity provider) |
 | `maxCost` | `number` | — | Abort if estimated cost exceeds limit ($) |
 | `costAlert` | `number` | — | Print warning when cost approaches threshold |
 | `timeout` | `number` | — | Seconds to wait for the workers; then `BurstTimeoutError`. The workers keep running; pass its `sessionId` to `attach()` to collect later |
@@ -154,12 +154,21 @@ the `stet image build` command to run if the image for its `arch` is missing.
 import {
   BurstError,
   BurstPartialError,   // some items failed — .results, .errors (one entry per item)
-  BurstQuotaError,     // Fargate vCPU quota exceeded
+  BurstQuotaError,     // the Fargate vCPU quota fits no worker at all
   BurstCostLimitError, // estimated cost > maxCost
   BurstTimeoutError,   // timeout expired
   BurstSetupError,     // AWS infrastructure not configured
 } from 'stet'
 ```
+
+## Checks before launch
+
+Before anything is created in AWS, `map()` checks that the config file has a
+bucket, ECR base URI and role ARNs (`BurstSetupError` if not: run
+`stet setup`), that `workers`, `cpu` and `memory` are positive, and the
+Fargate vCPU quota from Service Quotas (`L-3032A538`, or `L-36FBB829` with
+`spot`). If Service Quotas cannot be read, it uses `fargate_quota_vcpu` from
+the config file.
 
 ## Failed workers
 

@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The quota check reads the Fargate vCPU quota from Service Quotas (Spot quota for `spot`), falling back to `fargate_quota_vcpu`; a quota that fits fewer workers prints the contract's two warning lines and uses fewer, and `BurstQuotaError` (with `actualWorkers` 0) is raised only when no worker fits (#30)
+- `map()`, `mapTolerant()` and `Pool.map()` validate the config and the worker count, CPU and memory before any AWS call, so an unconfigured machine gets a `BurstSetupError` instead of AWS SDK errors (#31)
+- `spot: true` launches on the `FARGATE_SPOT` capacity provider; it used to run on-demand (#32)
+- Cost and progress lines match the contract's format (`🚀 Starting burst cluster with N workers`, `~$X.XX/hour`, `⏳ Progress: d/t tasks (12.3s elapsed)`, the two quota lines, ...), and `🚀 Submitting tasks...` is printed (#33)
+
 - `BurstPartialError.results`/`.errors` and `mapTolerant()` have one entry per input item again: a failed chunk contributes one error per item, carrying the worker's `.error` text, and a legitimate `null` result counts as a success (#23)
 - Workers run every item of a chunk and record per-item errors instead of failing the whole chunk on the first throw (#23)
 - A worker whose ECS task stops without writing a status (OOM, image pull failure, crash) now fails its chunk with the ECS stop reason instead of hanging `map()`; a `RunTask` that starts no task fails its chunk at launch (#25)

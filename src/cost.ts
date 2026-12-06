@@ -24,44 +24,65 @@ function stderr(msg: string): void {
 	process.stderr.write(`${msg}\n`);
 }
 
+// The lines below are the contract's cost and progress output
+// (ARCHITECTURE.md, Cost Reporting Format), rendered as burst-core's
+// internal/cost does: money with 2 decimals, elapsed as "12.3s" or "2m 5.0s".
+
+/** e.g. "15.3s", "2m 4.5s" */
+export function formatElapsed(seconds: number): string {
+	if (seconds < 60) return `${seconds.toFixed(1)}s`;
+	const mins = Math.floor(seconds / 60);
+	return `${mins}m ${(seconds - mins * 60).toFixed(1)}s`;
+}
+
+function elapsedText(elapsed: string | number): string {
+	return typeof elapsed === "number" ? formatElapsed(elapsed) : elapsed;
+}
+
 export function printStart(workers: number): void {
-	stderr(`🚀 Starting ${workers} Fargate worker${workers === 1 ? "" : "s"}...`);
+	stderr(`🚀 Starting burst cluster with ${workers} workers`);
 }
 
 export function printCostEstimate(rate: number): void {
-	stderr(`💰 Estimated cost: $${rate.toFixed(4)}/hr`);
+	stderr(`💰 Estimated cost: ~$${rate.toFixed(2)}/hour`);
 }
 
 export function printProcessing(total: number, workers: number): void {
+	stderr(`📊 Processing ${total} items with ${workers} workers`);
+}
+
+/** avg is items per chunk; printed as a whole number, as in aji. */
+export function printChunks(chunks: number, avg: number): void {
 	stderr(
-		`📊 Processing ${total} item${total === 1 ? "" : "s"} across ${workers} worker${workers === 1 ? "" : "s"}`,
+		`📦 Created ${chunks} chunks (avg ${Math.floor(avg)} items per chunk)`,
 	);
 }
 
-export function printChunks(chunks: number, avg: number): void {
-	stderr(
-		`📦 ${chunks} chunk${chunks === 1 ? "" : "s"} (avg ${avg.toFixed(1)} items each)`,
-	);
+export function printSubmitting(): void {
+	stderr("🚀 Submitting tasks...");
 }
 
 export function printSubmitted(n: number): void {
-	stderr(`✓ ${n} task${n === 1 ? "" : "s"} submitted`);
+	stderr(`✓ Submitted ${n} tasks`);
 }
 
+/** elapsed: seconds, or text already formatted. */
 export function printProgress(
 	done: number,
 	total: number,
-	elapsed: string,
+	elapsed: string | number,
 ): void {
-	stderr(`⏳ ${done}/${total} complete (${elapsed})`);
+	stderr(
+		`⏳ Progress: ${done}/${total} tasks (${elapsedText(elapsed)} elapsed)`,
+	);
 }
 
-export function printCompleted(elapsed: string): void {
-	stderr(`✓ Completed in ${elapsed}`);
+export function printCompleted(elapsed: string | number): void {
+	stderr(`✓ Completed in ${elapsedText(elapsed)}`);
 }
 
 export function printActualCost(cost: number): void {
-	stderr(`💰 Actual cost: $${cost.toFixed(4)}`);
+	stderr(`💰 Actual cost: $${cost.toFixed(2)}`);
 }
 
 export function printQuotaWarning(
@@ -71,10 +92,15 @@ export function printQuotaWarning(
 	actualVcpu: number,
 ): void {
 	stderr(
-		`⚠ Quota limit: requested ${req} workers (${reqVcpu} vCPU), using ${actual} workers (${actualVcpu} vCPU)`,
+		`⚠ Requested ${req} workers (${reqVcpu} vCPUs) but quota allows ${actual} workers (${actualVcpu} vCPUs)`,
+	);
+	stderr(
+		`⚠ Using ${actual} workers instead. Request quota increase: https://console.aws.amazon.com/servicequotas/`,
 	);
 }
 
 export function printCostAlert(threshold: number): void {
-	stderr(`⚠ Cost alert: approaching $${threshold.toFixed(4)} threshold`);
+	stderr(
+		`⚠ Estimated cost exceeds alert threshold of $${threshold.toFixed(2)}`,
+	);
 }

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { serialize } from 'node:v8'
 import { Session, DetachedSession, taskId, type SessionOptions } from '../../src/session.js'
-import { BurstPartialError, BurstTimeoutError } from '../../src/errors.js'
+import { BurstPartialError, BurstQuotaError, BurstTimeoutError } from '../../src/errors.js'
 import { encodeTaskFile } from '../../src/serialize.js'
 import type { Config } from '../../src/config.js'
 import { installFakeAws, type FakeAws } from './helpers/fake-aws.js'
@@ -304,5 +304,73 @@ describe('DetachedSession.collect', () => {
       'worker crashed',
       null,
     ])
+  })
+})
+
+describe('Session.run quota', () => {
+  const finish = () => {
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      const i = Number(tid.slice(5))
+      fake.put(key(sessionId, i, 'result'), serialize([i]))
+      fake.put(key(sessionId, i, 'status'), 'done')
+    }
+  }
+
+  it('uses fewer workers when the vCPU quota is short, with the two warning lines', async () => {
+    fake.quotas['L-3032A538'] = 8
+    finish()
+    const results = await makeSession({ workers: 4, cpu: 4 }).run([1, 2, 3, 4], (x: unknown) => x, 'img', Buffer.from('b'))
+    expect(fake.callNames('ecs').filter((n) => n === 'RunTask')).toHaveLength(2)
+    expect(results).toEqual([0, 1])
+    const text = stderr.join('')
+    expect(text).toContain('⚠ Requested 4 workers (16 vCPUs) but quota allows 2 workers (8 vCPUs)')
+    expect(text).toContain('⚠ Using 2 workers instead. Request quota increase: https://console.aws.amazon.com/servicequotas/')
+  })
+
+  it('throws BurstQuotaError before creating anything when no worker fits', async () => {
+    fake.quotas['L-3032A538'] = 2
+    const err = (await makeSession({ workers: 4, cpu: 4 })
+      .run([1, 2], (x: unknown) => x, 'img', Buffer.from('b'))
+      .catch((e: unknown) => e)) as BurstQuotaError
+    expect(err).toBeInstanceOf(BurstQuotaError)
+    expect(err.requestedWorkers).toBe(2)
+    expect(err.actualWorkers).toBe(0)
+    expect(err.quotaName).toBe('Fargate On-Demand vCPU resource count (L-3032A538)')
+    expect(err.quotaValue).toBe(2)
+    expect(fake.calls.filter((c) => c.service !== 'servicequotas')).toEqual([])
+  })
+
+  it('falls back to fargate_quota_vcpu from the config when Service Quotas cannot be read', async () => {
+    fake.quotas = {}
+    finish()
+    const cfg = { ...makeConfig(), fargateQuotaVcpu: 4 }
+    await makeSession({ cfg, workers: 2, cpu: 4 }).run([1, 2], (x: unknown) => x, 'img', Buffer.from('b'))
+    expect(fake.callNames('ecs').filter((n) => n === 'RunTask')).toHaveLength(1)
+  })
+})
+
+describe('Session.run spot', () => {
+  it('launches on FARGATE_SPOT and checks the Spot quota', async () => {
+    fake.onRunTask = ({ sessionId }) => {
+      fake.put(key(sessionId, 0, 'result'), serialize([1]))
+      fake.put(key(sessionId, 0, 'status'), 'done')
+    }
+    await makeSession({ workers: 1, spot: true }).run([1], (x: unknown) => x, 'img', Buffer.from('b'))
+    const run = fake.calls.find((c) => c.name === 'RunTask')!
+    expect(run.input.capacityProviderStrategy).toEqual([{ capacityProvider: 'FARGATE_SPOT', weight: 1 }])
+    expect(run.input.launchType).toBeUndefined()
+    const quota = fake.calls.find((c) => c.name === 'GetServiceQuota')!
+    expect(quota.input.QuotaCode).toBe('L-36FBB829')
+  })
+
+  it('launches on-demand FARGATE without spot', async () => {
+    fake.onRunTask = ({ sessionId }) => {
+      fake.put(key(sessionId, 0, 'result'), serialize([1]))
+      fake.put(key(sessionId, 0, 'status'), 'done')
+    }
+    await makeSession({ workers: 1 }).run([1], (x: unknown) => x, 'img', Buffer.from('b'))
+    const run = fake.calls.find((c) => c.name === 'RunTask')!
+    expect(run.input.launchType).toBe('FARGATE')
+    expect(run.input.capacityProviderStrategy).toBeUndefined()
   })
 })

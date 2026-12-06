@@ -78,6 +78,7 @@ describe('Executor', () => {
           spot: false,
           fargateQuotaVcpu: 256,
         }),
+        validateConfig: () => {},
       }))
       vi.doMock('../../src/bundle.js', () => ({
         bundleFunction: async () => ({ bundle: Buffer.from(''), entryPoint: 'index.js' }),
@@ -122,6 +123,7 @@ describe('Executor', () => {
           spot: false,
           fargateQuotaVcpu: 256,
         }),
+        validateConfig: () => {},
       }))
       vi.doMock('../../src/bundle.js', () => ({
         bundleFunction: async () => ({ bundle: Buffer.from(''), entryPoint: 'index.js' }),

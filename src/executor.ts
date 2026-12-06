@@ -33,6 +33,30 @@ export function assertNotInWorker(): void {
 	}
 }
 
+/**
+ * Throws unless workers is a positive integer and cpu and memory are
+ * positive, before anything is sent to AWS (aji validateResources).
+ */
+export function validateResources(
+	workers: number,
+	cpu: number,
+	memoryGb: number,
+): void {
+	const problems: string[] = [];
+	if (!Number.isInteger(workers) || workers < 1) {
+		problems.push(`workers must be a positive integer, got ${workers}`);
+	}
+	if (!(cpu > 0)) problems.push(`cpu must be greater than 0, got ${cpu}`);
+	if (!(memoryGb > 0)) {
+		problems.push(`memory must be greater than 0 GB, got ${memoryGb}`);
+	}
+	if (problems.length > 0) {
+		throw new BurstError(
+			`${problems.join("; ")} (set it in the options or in ~/.burst/config.json)`,
+		);
+	}
+}
+
 export function parseMemoryGb(memory: string): number {
 	const upper = memory.toUpperCase().trim();
 	if (upper.endsWith("GB")) {
@@ -67,11 +91,12 @@ export class Executor {
 
 		const opts = { ...this._options, ...overrides };
 
-		const { loadConfig } = await import("./config.js");
+		const { loadConfig, validateConfig } = await import("./config.js");
 		let cfg: Config = await loadConfig();
 		if (opts.region) {
 			cfg = { ...cfg, region: opts.region };
 		}
+		validateConfig(cfg);
 
 		const { bundleFunction } = await import("./bundle.js");
 		const { resolveWorkerImage } = await import("./env.js");
@@ -81,6 +106,7 @@ export class Executor {
 		const memoryGb = opts.memory
 			? parseMemoryGb(opts.memory)
 			: cfg.defaultMemoryGb;
+		validateResources(workers, cpu, memoryGb);
 
 		// Cost limit check BEFORE any AWS calls
 		if (opts.maxCost !== undefined) {
@@ -132,11 +158,12 @@ export class Executor {
 
 		const opts = { ...this._options, ...overrides };
 
-		const { loadConfig } = await import("./config.js");
+		const { loadConfig, validateConfig } = await import("./config.js");
 		let cfg: Config = await loadConfig();
 		if (opts.region) {
 			cfg = { ...cfg, region: opts.region };
 		}
+		validateConfig(cfg);
 
 		const { bundleFunction } = await import("./bundle.js");
 		const { resolveWorkerImage } = await import("./env.js");
@@ -146,6 +173,7 @@ export class Executor {
 		const memoryGb = opts.memory
 			? parseMemoryGb(opts.memory)
 			: cfg.defaultMemoryGb;
+		validateResources(workers, cpu, memoryGb);
 
 		const bundleResult: BundleResult = await bundleFunction(
 			fn as ((...args: unknown[]) => unknown) | FnRef,
