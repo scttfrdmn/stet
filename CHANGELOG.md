@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `stet config set <key> <value>` writes the value with its JSON type (numbers, booleans, `null`), accepts the file's snake_case keys, rejects unknown keys, and changes only that key: it used to store strings (which burst-core and aji cannot load), ignore snake_case keys, drop keys stet does not know, and fill absent keys with stet's defaults such as `max_cost_per_job: 10` (#29)
+- `saveConfig` keeps keys it does not know (#29)
+
 ## [0.1.0] - 2026-04-02
 
 ### Added

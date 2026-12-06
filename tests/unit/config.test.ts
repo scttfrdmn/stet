@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { writeFile, mkdir, stat } from 'node:fs/promises'
+import { writeFile, mkdir, stat, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
-import { loadConfig, saveConfig, validateConfig, type Config } from '../../src/config.js'
+import { loadConfig, saveConfig, setConfigValue, validateConfig, type Config } from '../../src/config.js'
 import { BurstSetupError } from '../../src/errors.js'
 
 function tempDir(): string {
@@ -146,5 +146,89 @@ describe('validateConfig', () => {
       taskRoleArn: 'arn:aws:iam::123:role/task',
     } as unknown as Config
     expect(() => validateConfig(cfg)).not.toThrow()
+  })
+})
+
+describe('stet config set', () => {
+  let dir: string
+  let path: string
+  let origPath: string | undefined
+
+  beforeEach(async () => {
+    dir = tempDir()
+    await mkdir(dir, { recursive: true })
+    path = join(dir, 'config.json')
+    origPath = process.env['BURST_CONFIG_PATH']
+    process.env['BURST_CONFIG_PATH'] = path
+  })
+
+  afterEach(() => {
+    if (origPath === undefined) delete process.env['BURST_CONFIG_PATH']
+    else process.env['BURST_CONFIG_PATH'] = origPath
+  })
+
+  const readJson = async () => JSON.parse(await readFile(path, 'utf-8')) as Record<string, unknown>
+
+  it('changes one key, typed, and leaves the rest of the shared file alone', async () => {
+    await writeFile(path, JSON.stringify({ region: 'us-east-1', s3_bucket: 'b', custom_key: 1 }))
+    await setConfigValue('default_workers', '20')
+    expect(await readJson()).toEqual({ region: 'us-east-1', s3_bucket: 'b', custom_key: 1, default_workers: 20 })
+    expect((await loadConfig()).defaultWorkers).toBe(20)
+  })
+
+  it('parses each key by its type', async () => {
+    await setConfigValue('default_cpu', '4')
+    await setConfigValue('max_cost_per_job', '12.5')
+    await setConfigValue('cost_alert_threshold', 'null')
+    await setConfigValue('spot', 'true')
+    await setConfigValue('backend', 'fargate')
+    await setConfigValue('region', 'eu-west-1')
+    expect(await readJson()).toEqual({
+      default_cpu: 4,
+      max_cost_per_job: 12.5,
+      cost_alert_threshold: null,
+      spot: true,
+      backend: 'fargate',
+      region: 'eu-west-1',
+    })
+  })
+
+  it('accepts camelCase names for the same keys', async () => {
+    await setConfigValue('defaultMemoryGb', '8')
+    expect(await readJson()).toEqual({ default_memory_gb: 8 })
+  })
+
+  it('rejects unknown keys and badly typed values without writing', async () => {
+    await writeFile(path, '{"region":"us-east-1"}')
+    await expect(setConfigValue('nope', '1')).rejects.toThrow(/Unknown config key/)
+    await expect(setConfigValue('default_workers', 'many')).rejects.toThrow(/positive integer/)
+    await expect(setConfigValue('default_workers', '0')).rejects.toThrow(/positive integer/)
+    await expect(setConfigValue('spot', 'yes')).rejects.toThrow(/true or false/)
+    await expect(setConfigValue('backend', 'lambda')).rejects.toThrow(/fargate or ec2/)
+    await expect(setConfigValue('max_cost_per_job', '-1')).rejects.toThrow(/number >= 0/)
+    expect(await readJson()).toEqual({ region: 'us-east-1' })
+  })
+
+  it('creates the file with mode 0o600', async () => {
+    await setConfigValue('region', 'us-east-2')
+    expect((await stat(path)).mode & 0o777).toBe(0o600)
+  })
+})
+
+describe('saveConfig with a shared file', () => {
+  it('keeps keys stet does not know', async () => {
+    const dir = tempDir()
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, 'config.json')
+    const origPath = process.env['BURST_CONFIG_PATH']
+    process.env['BURST_CONFIG_PATH'] = path
+    try {
+      await writeFile(path, JSON.stringify({ region: 'us-east-1', custom_key: 'kept' }))
+      await saveConfig(await loadConfig())
+      expect(JSON.parse(await readFile(path, 'utf-8')).custom_key).toBe('kept')
+    } finally {
+      if (origPath === undefined) delete process.env['BURST_CONFIG_PATH']
+      else process.env['BURST_CONFIG_PATH'] = origPath
+    }
   })
 })
