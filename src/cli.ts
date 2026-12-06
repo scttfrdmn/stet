@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { parseCli } from "./cli-args.js";
 
 const VERSION = "0.1.0";
 
@@ -38,19 +38,22 @@ Usage:
 Options:
   --help     Show this help
   --version  Print version
+
+Flags after a command (--region, --profile, --json, ...) are passed to
+burst-core unchanged.
 `);
 }
 
-async function cmdSetup(positionals: string[]): Promise<void> {
-	burstCore(["setup", ...positionals]);
+async function cmdSetup(args: string[]): Promise<void> {
+	burstCore(["setup", ...args]);
 }
 
-async function cmdStatus(positionals: string[]): Promise<void> {
-	burstCore(["status", ...positionals]);
+async function cmdStatus(args: string[]): Promise<void> {
+	burstCore(["status", ...args]);
 }
 
-async function cmdSession(positionals: string[]): Promise<void> {
-	const [sub, ...rest] = positionals;
+async function cmdSession(args: string[]): Promise<void> {
+	const [sub, ...rest] = args;
 	switch (sub) {
 		case "list":
 			burstCore(["session", "list", ...rest]);
@@ -76,8 +79,8 @@ async function cmdSession(positionals: string[]): Promise<void> {
 	}
 }
 
-async function cmdConfig(positionals: string[]): Promise<void> {
-	const [sub, key, value] = positionals;
+async function cmdConfig(args: string[]): Promise<void> {
+	const [sub, key, value] = args;
 	const { loadConfig, saveConfig } = await import("./config.js");
 	const cfg = await loadConfig();
 
@@ -101,46 +104,33 @@ async function cmdConfig(positionals: string[]): Promise<void> {
 }
 
 async function main(): Promise<void> {
-	const { values, positionals } = parseArgs({
-		args: process.argv.slice(2),
-		options: {
-			help: { type: "boolean", short: "h" },
-			version: { type: "boolean", short: "v" },
-		},
-		allowPositionals: true,
-		strict: false,
-	});
+	const action = parseCli(process.argv.slice(2));
 
-	if (values.version) {
+	if (action.kind === "version") {
 		process.stdout.write(`stet v${VERSION}\n`);
 		return;
 	}
-
-	if (values.help || positionals.length === 0) {
+	if (action.kind === "help") {
 		printHelp();
 		return;
 	}
 
-	const [cmd, ...rest] = positionals;
-
-	switch (cmd) {
+	const { command, args } = action;
+	switch (command) {
 		case "setup":
-			await cmdSetup(rest);
+			await cmdSetup(args);
 			break;
 		case "status":
-			await cmdStatus(rest);
+			await cmdStatus(args);
 			break;
 		case "session":
-			await cmdSession(rest);
+			await cmdSession(args);
 			break;
 		case "config":
-			await cmdConfig(rest);
-			break;
-		case "version":
-			process.stdout.write(`stet v${VERSION}\n`);
+			await cmdConfig(args);
 			break;
 		default:
-			process.stderr.write(`Unknown command: ${cmd}\n`);
+			process.stderr.write(`Unknown command: ${command}\n`);
 			printHelp();
 			process.exit(1);
 	}
