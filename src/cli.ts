@@ -26,7 +26,9 @@ function printHelp(): void {
 	process.stdout.write(`stet v${VERSION} — cloud bursting for TypeScript
 
 Usage:
-  stet setup                      Provision AWS infrastructure
+  stet setup [--arch amd64|arm64] Provision AWS infrastructure (burst-core setup)
+                                  and build the worker image
+  stet image build [--arch ...]   Build and push the worker image for an arch
   stet status                     Show burst cluster status
   stet session list               List active sessions
   stet session status <id>        Show session status
@@ -41,8 +43,68 @@ Options:
 `);
 }
 
-async function cmdSetup(positionals: string[]): Promise<void> {
-	burstCore(["setup", ...positionals]);
+/** Value of `--name value` or `--name=value` in args. */
+function flagValue(args: string[], name: string): string | undefined {
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === name) return args[i + 1];
+		if (args[i].startsWith(`${name}=`)) return args[i].slice(name.length + 1);
+	}
+	return undefined;
+}
+
+/** args without `--name value` / `--name=value`. */
+function withoutFlag(args: string[], name: string): string[] {
+	const out: string[] = [];
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === name) {
+			i++;
+			continue;
+		}
+		if (args[i].startsWith(`${name}=`)) continue;
+		out.push(args[i]);
+	}
+	return out;
+}
+
+/** The burst-core flags that select the AWS account and region. */
+function awsFlags(args: string[]): string[] {
+	const out: string[] = [];
+	for (const name of ["--region", "--profile"]) {
+		const v = flagValue(args, name);
+		if (v !== undefined) out.push(name, v);
+	}
+	return out;
+}
+
+/** The arguments after the command word, exactly as given. */
+function argsAfter(cmd: string): string[] {
+	const argv = process.argv.slice(2);
+	return argv.slice(argv.indexOf(cmd) + 1);
+}
+
+async function buildImage(args: string[]): Promise<void> {
+	const { buildWorkerImage, parseArch, WORKER_REPOSITORY } = await import(
+		"./image.js"
+	);
+	requireBurstCore();
+	const arch = parseArch(flagValue(args, "--arch"));
+	const tag = await buildWorkerImage({ arch, burstCoreArgs: awsFlags(args) });
+	process.stdout.write(`Worker image ${WORKER_REPOSITORY}:${tag} (${arch})\n`);
+}
+
+async function cmdSetup(): Promise<void> {
+	// Flags go to burst-core verbatim, except --arch, which is stet's.
+	const args = argsAfter("setup");
+	burstCore(["setup", ...withoutFlag(args, "--arch")]);
+	await buildImage(args);
+}
+
+async function cmdImage(positionals: string[]): Promise<void> {
+	if (positionals[0] !== "build") {
+		process.stderr.write("Usage: stet image build [--arch amd64|arm64]\n");
+		process.exit(1);
+	}
+	await buildImage(argsAfter("build"));
 }
 
 async function cmdStatus(positionals: string[]): Promise<void> {
@@ -125,7 +187,10 @@ async function main(): Promise<void> {
 
 	switch (cmd) {
 		case "setup":
-			await cmdSetup(rest);
+			await cmdSetup();
+			break;
+		case "image":
+			await cmdImage(rest);
 			break;
 		case "status":
 			await cmdStatus(rest);

@@ -1,8 +1,3 @@
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import {
 	DescribeImagesCommand,
 	ECRClient,
@@ -12,15 +7,18 @@ import {
 import type { BundleResult } from "./bundle.js";
 import type { Config } from "./config.js";
 import { BurstSetupError } from "./errors.js";
+import {
+	WORKER_REPOSITORY,
+	parseArch,
+	readWorkerImageFiles,
+	workerImageTag,
+} from "./image.js";
 
-const BASE_IMAGE_TAG = "base";
-const BASE_REPO_NAME = "burst-workers-typescript";
-
-async function imageExists(
+export async function imageExists(
 	ecr: ECRClient,
 	repositoryName: string,
 	imageTag: string,
-): Promise<string | null> {
+): Promise<boolean> {
 	try {
 		const resp = await ecr.send(
 			new DescribeImagesCommand({
@@ -28,8 +26,7 @@ async function imageExists(
 				imageIds: [{ imageTag }],
 			}),
 		);
-		const detail = resp.imageDetails?.[0];
-		return detail ? `${repositoryName}:${imageTag}` : null;
+		return (resp.imageDetails?.length ?? 0) > 0;
 	} catch (err) {
 		if (
 			err instanceof RepositoryNotFoundException ||
@@ -37,85 +34,38 @@ async function imageExists(
 			(err as { name?: string }).name === "ImageNotFoundException" ||
 			(err as { name?: string }).name === "RepositoryNotFoundException"
 		) {
-			return null;
+			return false;
 		}
 		throw err;
 	}
 }
 
-function ecrUri(cfg: Config, repositoryName: string, tag: string): string {
-	return `${cfg.ecrBaseUri}/${repositoryName}:${tag}`;
-}
-
-async function runBurstCore(args: string[]): Promise<void> {
-	await new Promise<void>((resolve, reject) => {
-		const proc = spawn("burst-core", args, { stdio: "inherit" });
-		proc.on("close", (code) => {
-			if (code === 0) resolve();
-			else reject(new Error(`burst-core exited with code ${code}`));
-		});
-		proc.on("error", reject);
-	});
-}
-
+/**
+ * Returns the URI of the worker image for this stet build and arch, after
+ * checking that it is in ECR. `stet setup` or `stet image build` creates it.
+ */
 export async function resolveWorkerImage(
 	bundleResult: BundleResult,
 	cfg: Config,
+	arch?: string,
 ): Promise<string> {
+	if (bundleResult.hasNativeModules) {
+		throw new BurstSetupError(
+			"bundle",
+			"the function imports native (.node) modules, which cannot be bundled",
+			"Use pure-JS dependencies; native module support is tracked in https://github.com/scttfrdmn/stet/issues/22",
+		);
+	}
+
+	const a = parseArch(arch);
+	const tag = workerImageTag(await readWorkerImageFiles(), a);
 	const ecr = new ECRClient({ region: cfg.region });
-
-	if (!bundleResult.hasNativeModules) {
-		// Pure-JS path: check for pre-built base image
-		const uri = await imageExists(ecr, BASE_REPO_NAME, BASE_IMAGE_TAG);
-		if (!uri) {
-			throw new BurstSetupError(
-				"image",
-				`Base worker image ${BASE_REPO_NAME}:${BASE_IMAGE_TAG} not found in ECR`,
-				"Run 'stet setup' to provision base worker image",
-			);
-		}
-		return ecrUri(cfg, BASE_REPO_NAME, BASE_IMAGE_TAG);
+	if (!(await imageExists(ecr, WORKER_REPOSITORY, tag))) {
+		throw new BurstSetupError(
+			"image",
+			`Worker image ${WORKER_REPOSITORY}:${tag} not found in ECR`,
+			`Run 'stet image build --arch ${a}' (or 'stet setup --arch ${a}')`,
+		);
 	}
-
-	// Native-module path: use package-lock.json hash
-	process.stderr.write(
-		"⚠ Native modules detected — using environment-specific worker image\n",
-	);
-
-	const envHash = await getNativeEnvHash();
-	const repoName = BASE_REPO_NAME;
-	const existing = await imageExists(ecr, repoName, envHash);
-	if (existing) {
-		return ecrUri(cfg, repoName, envHash);
-	}
-
-	// Build native image via burst-core
-	const dockerfilePath = join(process.cwd(), "Dockerfile.worker.native");
-	await runBurstCore([
-		"image",
-		"build",
-		"--lang",
-		"typescript",
-		"--env-hash",
-		envHash,
-		"--dockerfile",
-		dockerfilePath,
-	]);
-
-	return ecrUri(cfg, repoName, envHash);
-}
-
-async function getNativeEnvHash(): Promise<string> {
-	const lockPath = join(process.cwd(), "package-lock.json");
-	if (existsSync(lockPath)) {
-		const content = await readFile(lockPath);
-		return createHash("sha256").update(content).digest("hex").slice(0, 16);
-	}
-	// Fallback: hash package.json
-	const pkgPath = join(process.cwd(), "package.json");
-	if (existsSync(pkgPath)) {
-		const content = await readFile(pkgPath);
-		return createHash("sha256").update(content).digest("hex").slice(0, 16);
-	}
-	return "unknown";
+	return `${cfg.ecrBaseUri}/${WORKER_REPOSITORY}:${tag}`;
 }

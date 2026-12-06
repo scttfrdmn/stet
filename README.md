@@ -13,12 +13,13 @@ const results = await map(items, x => expensiveCompute(x), { workers: 50 })
 
 ## Key Innovation
 
-For pure TypeScript/JavaScript functions, `stet` uses **esbuild** to bundle your function and all its imports into a single CJS bundle. This bundle is embedded directly in the task file alongside your data — no per-job Docker build. The pre-built `burst-workers-typescript:base` image handles all pure-JS jobs instantly.
+For pure TypeScript/JavaScript functions, `stet` uses **esbuild** to bundle your function and all its imports into a single CJS bundle. This bundle is embedded directly in the task file alongside your data — no per-job Docker build. One worker image per stet version and CPU architecture (`burst-workers-typescript:base-<hash>-<arch>`, built once by `stet setup`) runs every pure-JS job.
 
 ## Requirements
 
 - Node.js ≥ 20
 - [burst-core](https://github.com/scttfrdmn/burst-core) CLI in PATH
+- Docker or Podman, once, to build the worker image (`stet setup`)
 - AWS credentials (via environment or `~/.aws/credentials`)
 
 ## Installation
@@ -100,17 +101,26 @@ await ds.cleanup()
 | `costAlert` | `number` | — | Print warning when cost approaches threshold |
 | `timeout` | `number` | — | Seconds to wait for the workers; then `BurstTimeoutError`. The workers keep running; pass its `sessionId` to `attach()` to collect later |
 | `region` | `string` | config region | AWS region override |
+| `arch` | `'amd64' \| 'arm64'` | `'amd64'` | Worker CPU architecture; needs the worker image for that arch |
 | `signal` | `AbortSignal` | — | Stops waiting and rejects with `signal.reason`; the workers keep running |
 
 ## Setup
 
 ```bash
-# Install burst-core and configure AWS infrastructure
-burst-core setup
-
-# Or use the stet CLI
+# AWS resources (burst-core setup), then build and push the amd64 worker image
 stet setup
+
+# Flags other than --arch go to burst-core setup
+stet setup --region us-west-2 --arch arm64
+
+# Only the worker image, e.g. after upgrading stet or for another arch
+stet image build --arch arm64
 ```
+
+The worker image is `node:22-slim` plus stet's bundled worker, tagged
+`base-<hash>-<arch>` where the hash covers the Dockerfile and the worker, so
+each stet release uses its own image. `map()` throws `BurstSetupError` naming
+the `stet image build` command to run if the image for its `arch` is missing.
 
 ## Error Classes
 
@@ -134,13 +144,12 @@ instead of leaving `map()` waiting. stet checks this every 15 seconds with
 `ecs:ListTasks` and `ecs:DescribeTasks`; without those permissions it warns
 once and relies on the status files and `timeout`.
 
-## Native Module Support
+## Native Modules
 
-If your function imports native `.node` modules, `stet` automatically detects this and builds an environment-specific worker image using `burst-core image build`. A warning is printed:
-
-```
-⚠ Native modules detected — using environment-specific worker image
-```
+Functions that import native `.node` addons are not supported yet: `map()`
+throws `BurstSetupError` (step `bundle`) before any AWS call. See
+[#22](https://github.com/scttfrdmn/stet/issues/22) for the planned
+environment-specific image.
 
 ## License
 
