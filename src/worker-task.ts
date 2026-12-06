@@ -6,9 +6,9 @@
 
 import { randomBytes } from "node:crypto";
 import { unlink, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	type ItemError,
 	decodeTaskFile,
@@ -64,11 +64,14 @@ export async function runItems(
 	return { results, errors };
 }
 
+/** Loads the bundle (an ES module) and returns its `__fn` export. */
 async function loadBundle(bundle: Buffer, path: string): Promise<ItemFn> {
 	await writeFile(path, bundle);
-	const mod = createRequire(path)(path) as { __fn?: unknown };
+	const mod = (await import(pathToFileURL(path).href)) as { __fn?: unknown };
 	if (typeof mod.__fn !== "function") {
-		throw new Error("worker bundle does not export a function as __fn");
+		throw new Error(
+			`worker bundle does not export a function (got ${typeof mod.__fn})`,
+		);
 	}
 	return mod.__fn as ItemFn;
 }
@@ -95,7 +98,7 @@ export async function runWorkerTask(task: WorkerTask): Promise<number> {
 
 	const bundlePath = join(
 		tmpdir(),
-		`stet-worker-${sessionId}-${taskId}-${randomBytes(4).toString("hex")}.cjs`,
+		`stet-worker-${sessionId}-${taskId}-${randomBytes(4).toString("hex")}.mjs`,
 	);
 	try {
 		const { bundle, items } = decodeTaskFile(await store.get(key("task")));

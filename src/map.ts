@@ -1,8 +1,9 @@
+import type { MapFn } from "./bundle.js";
 import { type BurstOptions, Executor } from "./executor.js";
 
 export async function map<T, U>(
 	items: T[],
-	fn: (item: T) => Promise<U> | U,
+	fn: MapFn<T, U>,
 	options?: BurstOptions,
 ): Promise<U[]> {
 	const executor = new Executor(options);
@@ -15,7 +16,7 @@ export async function map<T, U>(
 
 export async function mapTolerant<T, U>(
 	items: T[],
-	fn: (item: T) => Promise<U> | U,
+	fn: MapFn<T, U>,
 	options?: BurstOptions,
 ): Promise<(U | null)[]> {
 	const executor = new Executor(options);

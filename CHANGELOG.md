@@ -9,10 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `map()`, `mapTolerant()`, `Pool.map()` and `Executor.map()` accept a module reference, `{ module, export }`, and bundle that module with all its imports, so the function can use module-level values, helpers and npm packages (#21)
+
 - The build produces `dist/worker.cjs`, a self-contained worker (AWS SDK bundled in), and the package ships `docker/Dockerfile.worker` (#22)
 - `stet image build [--arch amd64|arm64]` builds and pushes the worker image with `burst-core image build`; `stet setup` runs `burst-core setup` (with its flags) and then builds the image (#22)
 
 ### Changed
+
+- Worker bundles are ES modules (top-level `await` and `import.meta` work); bundling errors such as a missing export are a `BurstError` before any AWS call (#21)
+- `map()` called on a stet worker throws instead of starting a session (#21)
 
 - The worker image tag is `base-<hash>-<arch>` (hash of the Dockerfile and worker) instead of a shared `base`, and `map()` looks up the image for its `arch`; a missing image is a `BurstSetupError` naming the command to run (#22)
 - The worker image is based on `node:22-slim` (#22)
@@ -37,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - 2026-04-02
 
 ### Added
+
+- `map()`, `mapTolerant()`, `Pool.map()` and `Executor.map()` accept a module reference, `{ module, export }`, and bundle that module with all its imports, so the function can use module-level values, helpers and npm packages (#21)
 
 - `map()` top-level convenience function — drop-in cloud parallel map for TypeScript
 - `Pool` class — caches worker image and bundle across repeated calls

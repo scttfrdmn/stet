@@ -78,7 +78,7 @@ describe('bundleFunction', () => {
     expect(result.hasNativeModules).toBe(false)
   }, 15000)
 
-  it('produces require()-able CJS bundle', async () => {
+  it('produces an importable ES module bundle', async () => {
     const fn = (x: number) => x + 10
     const result = await bundleFunction(fn)
 
@@ -86,13 +86,12 @@ describe('bundleFunction', () => {
     const { writeFile, unlink } = await import('node:fs/promises')
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
-    const { createRequire } = await import('node:module')
+    const { pathToFileURL } = await import('node:url')
 
-    const path = join(tmpdir(), `stet-bundle-test-${Date.now()}.cjs`)
+    const path = join(tmpdir(), `stet-bundle-test-${Date.now()}.mjs`)
     await writeFile(path, result.bundle)
     try {
-      const require_ = createRequire(import.meta.url)
-      const mod = require_(path) as { __fn: (x: number) => number }
+      const mod = (await import(pathToFileURL(path).href)) as { __fn: (x: number) => number }
       expect(mod.__fn(5)).toBe(15)
     } finally {
       await unlink(path).catch(() => undefined)

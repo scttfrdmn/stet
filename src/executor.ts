@@ -1,7 +1,7 @@
-import type { BundleResult } from "./bundle.js";
+import type { BundleResult, FnRef, MapFn } from "./bundle.js";
 import type { Config } from "./config.js";
 import { estimateCost, estimateCostPerHour } from "./cost.js";
-import { BurstCostLimitError } from "./errors.js";
+import { BurstCostLimitError, BurstError } from "./errors.js";
 import { Session } from "./session.js";
 
 export interface BurstOptions {
@@ -17,6 +17,20 @@ export interface BurstOptions {
 	signal?: AbortSignal;
 	/** CPU architecture for ECS task ("amd64" or "arm64"). Defaults to "amd64". */
 	arch?: string;
+}
+
+/**
+ * Throws if called on a stet worker. A referenced module is imported there to
+ * get the function; if importing it calls map(), the worker would start new
+ * sessions of its own.
+ */
+export function assertNotInWorker(): void {
+	const taskId = process.env.BURST_TASK_ID;
+	if (taskId && process.env.BURST_SESSION_ID) {
+		throw new BurstError(
+			`stet map() was called inside a stet worker (${process.env.BURST_SESSION_ID} ${taskId}). Put the function you pass to map() in a module that does not call map() when it is imported.`,
+		);
+	}
 }
 
 export function parseMemoryGb(memory: string): number {
@@ -41,13 +55,14 @@ export class Executor {
 	}
 
 	async map<T, U>(
-		fn: (item: T) => Promise<U> | U,
+		fn: MapFn<T, U>,
 		items: T[],
 		overrides?: BurstOptions,
 	): Promise<U[]> {
 		if (this._shutdown) {
 			throw new Error("Executor has been shut down");
 		}
+		assertNotInWorker();
 		if (items.length === 0) return [];
 
 		const opts = { ...this._options, ...overrides };
@@ -77,7 +92,7 @@ export class Executor {
 		}
 
 		const bundleResult: BundleResult = await bundleFunction(
-			fn as (...args: unknown[]) => unknown,
+			fn as ((...args: unknown[]) => unknown) | FnRef,
 		);
 		const imageUri = await resolveWorkerImage(bundleResult, cfg, opts.arch);
 
@@ -105,13 +120,14 @@ export class Executor {
 	}
 
 	async mapTolerant<T, U>(
-		fn: (item: T) => Promise<U> | U,
+		fn: MapFn<T, U>,
 		items: T[],
 		overrides?: BurstOptions,
 	): Promise<(U | null)[]> {
 		if (this._shutdown) {
 			throw new Error("Executor has been shut down");
 		}
+		assertNotInWorker();
 		if (items.length === 0) return [];
 
 		const opts = { ...this._options, ...overrides };
@@ -132,7 +148,7 @@ export class Executor {
 			: cfg.defaultMemoryGb;
 
 		const bundleResult: BundleResult = await bundleFunction(
-			fn as (...args: unknown[]) => unknown,
+			fn as ((...args: unknown[]) => unknown) | FnRef,
 		);
 		const imageUri = await resolveWorkerImage(bundleResult, cfg, opts.arch);
 
