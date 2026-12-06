@@ -2,8 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-
-const VERSION = "0.1.0";
+import { VERSION } from "./version.js";
 
 function requireBurstCore(): void {
 	const paths = (process.env.PATH ?? "").split(":");

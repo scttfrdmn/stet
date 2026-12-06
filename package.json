@@ -1,6 +1,6 @@
 {
   "name": "stet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Cloud bursting for TypeScript — AWS parallel map",
   "type": "module",
   "exports": {

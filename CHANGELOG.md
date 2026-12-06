@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-06-07
+
+### Added
+
+- `mapTolerant()` (and `Executor.mapTolerant()`): returns results with `null` for failed items instead of throwing `BurstPartialError`
+- `arch` option (`"amd64"` or `"arm64"`), sent as the task definition's `runtimePlatform.cpuArchitecture`
+- Integration tests against the substrate emulator, or real AWS with `BURST_USE_REAL_AWS=1`
+- CI workflows: unit tests (Node 20 and 22), integration tests, npm release on tags
+
+### Changed
+
+- Each session registers its own ECS task definition (`burst-{session-id}`) with the configured roles, `awsvpc` networking, the `arch` platform and CloudWatch Logs (`/burst/workers`, stream prefix `burst`), instead of passing the image URI as the task definition
+- Workers run in the default VPC's subnets with its `default` security group and a public IP; adds the `@aws-sdk/client-ec2` dependency
+
+### Fixed
+
+- The S3 client uses path-style addressing, so `AWS_ENDPOINT_URL` emulators work
+- `DetachedSession.collect()` compiles against `Session`'s polling method
+
 ## [0.1.0] - 2026-04-02
 
 ### Added
@@ -28,4 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dual ESM/CJS build via tsup
 - 70 unit tests, 7 test files
 
+[Unreleased]: https://github.com/scttfrdmn/stet/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/scttfrdmn/stet/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/scttfrdmn/stet/releases/tag/v0.1.0
