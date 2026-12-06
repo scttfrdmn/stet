@@ -1,9 +1,12 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { serialize } from 'node:v8'
+import { createHash } from 'node:crypto'
 import { Session, DetachedSession, taskId, type SessionOptions } from '../../src/session.js'
 import { BurstPartialError, BurstQuotaError, BurstTimeoutError } from '../../src/errors.js'
 import { encodeTaskFile } from '../../src/serialize.js'
 import type { Config } from '../../src/config.js'
+import { estimateCostPerHour } from '../../src/cost.js'
+import { VERSION } from '../../src/version.js'
 import { installFakeAws, type FakeAws } from './helpers/fake-aws.js'
 
 function makeConfig(): Config {
@@ -372,5 +375,154 @@ describe('Session.run spot', () => {
     const run = fake.calls.find((c) => c.name === 'RunTask')!
     expect(run.input.launchType).toBe('FARGATE')
     expect(run.input.capacityProviderStrategy).toBeUndefined()
+  })
+})
+
+describe('Session.run manifest', () => {
+  const manifestOf = (sid: string) => JSON.parse(fake.text(`sessions/${sid}/manifest.json`) ?? 'null')
+
+  /** The manifest statuses in the order they were written. */
+  const manifestWrites = () =>
+    fake.calls
+      .filter((c) => c.service === 's3' && c.name === 'PutObject' && String(c.input.Key).endsWith('/manifest.json'))
+      .map((c) => JSON.parse(Buffer.from(c.input.Body as Buffer).toString('utf-8')).status)
+
+  it('writes every contract field, initializing before the tasks and running before the launch', async () => {
+    let sid = ''
+    let atLaunch: Record<string, unknown> = {}
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      sid = sessionId
+      atLaunch = manifestOf(sessionId)
+      const i = Number(tid.slice(5))
+      fake.put(key(sessionId, i, 'result'), serialize([i]))
+      fake.put(key(sessionId, i, 'status'), 'done')
+    }
+    await makeSession({ workers: 5, cpu: 2, memoryGb: 4 }).run([1, 2], (x: unknown) => x, 'img', Buffer.from('bundle'))
+
+    // The first S3 write is the manifest, before any task file.
+    const s3Puts = fake.calls.filter((c) => c.service === 's3' && c.name === 'PutObject').map((c) => String(c.input.Key))
+    expect(s3Puts[0]).toBe(`sessions/${sid}/manifest.json`)
+    expect(manifestWrites()).toEqual(['initializing', 'running', 'complete'])
+    expect(atLaunch.status).toBe('running')
+    expect(atLaunch.workers_active).toBe(2)
+
+    const m = manifestOf(sid)
+    expect(m).toMatchObject({
+      session_id: sid,
+      language: 'typescript',
+      library_version: VERSION,
+      env_hash: `sha256:${createHash('sha256').update('bundle').digest('hex')}`,
+      status: 'complete',
+      tasks_total: 2,
+      tasks_complete: 2,
+      tasks_failed: 0,
+      workers_active: 0,
+      workers_requested: 5,
+      workers_actual: 2,
+      cpu: 2,
+      memory_gb: 4,
+      backend: 'fargate',
+      spot: false,
+      region: 'us-east-1',
+      chunk_count: 2,
+      task_count: 2,
+      cost_estimate_per_hour: estimateCostPerHour(2, 4, 2),
+    })
+    expect(Date.parse(m.created_at)).not.toBeNaN()
+    expect(Date.parse(m.updated_at)).toBeGreaterThanOrEqual(Date.parse(m.created_at))
+    expect(m.elapsed_seconds).toBeGreaterThanOrEqual(0)
+    expect(m.cost_actual).toBeGreaterThanOrEqual(0)
+  })
+
+  it('ends partial when some items failed and failed when all did', async () => {
+    let sid = ''
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      sid = sessionId
+      const i = Number(tid.slice(5))
+      if (i === 0) {
+        fake.put(key(sessionId, 0, 'error'), 'boom')
+        fake.put(key(sessionId, 0, 'status'), 'failed')
+      } else {
+        fake.put(key(sessionId, 1, 'result'), serialize([3, 4]))
+        fake.put(key(sessionId, 1, 'status'), 'done')
+      }
+    }
+    await makeSession().run([1, 2, 3, 4], (x: unknown) => x, 'img', Buffer.from('b')).catch(() => {})
+    expect(manifestOf(sid)).toMatchObject({ status: 'partial', tasks_complete: 1, tasks_failed: 1 })
+
+    fake.onRunTask = ({ sessionId, taskId: tid }) => {
+      sid = sessionId
+      const i = Number(tid.slice(5))
+      fake.put(key(sessionId, i, 'error'), 'boom')
+      fake.put(key(sessionId, i, 'status'), 'failed')
+    }
+    await makeSession().run([1, 2], (x: unknown) => x, 'img', Buffer.from('b')).catch(() => {})
+    expect(manifestOf(sid)).toMatchObject({ status: 'failed', tasks_complete: 0, tasks_failed: 2 })
+  })
+
+  it('stays running when the run times out, since the workers keep going', async () => {
+    let sid = ''
+    fake.onRunTask = ({ sessionId }) => {
+      sid = sessionId
+    }
+    await makeSession({ workers: 1, timeout: 0.05 }).run([1], (x: unknown) => x, 'img', Buffer.from('b')).catch(() => {})
+    expect(manifestOf(sid).status).toBe('running')
+  })
+})
+
+describe('DetachedSession.status', () => {
+  const sid = 'ts-20260315-aabbccdd'
+
+  it('counts the status files while the session runs', async () => {
+    const created = new Date(Date.now() - 30_000).toISOString()
+    fake.put(
+      `sessions/${sid}/manifest.json`,
+      JSON.stringify({ session_id: sid, status: 'running', tasks_total: 3, chunk_count: 3, tasks_complete: 0, tasks_failed: 0, workers_active: 3, cost_actual: 0, cost_estimate_per_hour: 1.5, created_at: created }),
+    )
+    fake.put(key(sid, 0, 'status'), 'done')
+    fake.put(key(sid, 1, 'status'), 'failed')
+    fake.put(key(sid, 2, 'status'), 'running')
+
+    const st = await new DetachedSession({ sessionId: sid, cfg: makeConfig() }).status()
+    expect(st).toMatchObject({ sessionId: sid, status: 'running', tasksTotal: 3, tasksComplete: 1, tasksFailed: 1, costEstimatePerHour: 1.5 })
+    expect(st.elapsedSeconds).toBeGreaterThanOrEqual(30)
+  })
+
+  it('reports a finished session from its manifest', async () => {
+    fake.put(
+      `sessions/${sid}/manifest.json`,
+      JSON.stringify({ session_id: sid, status: 'partial', tasks_total: 2, chunk_count: 2, tasks_complete: 1, tasks_failed: 1, workers_active: 0, elapsed_seconds: 12.5, cost_actual: 0.02, cost_estimate_per_hour: 1.5 }),
+    )
+    const st = await new DetachedSession({ sessionId: sid, cfg: makeConfig() }).status()
+    expect(st).toEqual({
+      sessionId: sid,
+      status: 'partial',
+      tasksTotal: 2,
+      tasksComplete: 1,
+      tasksFailed: 1,
+      workersActive: 0,
+      elapsedSeconds: 12.5,
+      costActual: 0.02,
+      costEstimatePerHour: 1.5,
+    })
+    expect(fake.calls.filter((c) => String(c.input.Key).endsWith('.status'))).toEqual([])
+  })
+
+  it('collect writes the final status', async () => {
+    fake.put(
+      `sessions/${sid}/manifest.json`,
+      JSON.stringify({ session_id: sid, status: 'running', tasks_total: 1, chunk_count: 1, cpu: 1, memory_gb: 2, elapsed_seconds: 0, cost_actual: 0 }),
+    )
+    fake.put(key(sid, 0, 'task'), encodeTaskFile(Buffer.from('b'), [1]))
+    fake.put(key(sid, 0, 'result'), serialize([10]))
+    fake.put(key(sid, 0, 'status'), 'done')
+
+    expect(await new DetachedSession({ sessionId: sid, cfg: makeConfig() }).collect(5)).toEqual([10])
+    expect(JSON.parse(fake.text(`sessions/${sid}/manifest.json`) ?? '')).toMatchObject({
+      status: 'complete',
+      tasks_complete: 1,
+      tasks_failed: 0,
+      workers_active: 0,
+    })
   })
 })

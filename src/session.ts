@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	DescribeSecurityGroupsCommand,
 	DescribeSubnetsCommand,
@@ -50,6 +50,7 @@ import {
 	decodeTaskFile,
 	encodeTaskFile,
 } from "./serialize.js";
+import { VERSION } from "./version.js";
 
 /** How often the client reads the task status files. */
 const STATUS_POLL_MS = 2000;
@@ -58,7 +59,7 @@ const LIVENESS_CHECK_MS = 15000;
 
 export interface SessionStatus {
 	sessionId: string;
-	status: "pending" | "running" | "complete" | "failed" | "partial";
+	status: SessionState;
 	tasksTotal: number;
 	tasksComplete: number;
 	tasksFailed: number;
@@ -94,30 +95,99 @@ export function chunkItems<T>(items: T[], n: number): T[][] {
 	return chunks;
 }
 
-function makeManifest(
+/** A session's status in its manifest (protocol.Status* in burst-core). */
+export type SessionState =
+	| "initializing"
+	| "running"
+	| "complete"
+	| "failed"
+	| "partial";
+
+/**
+ * sessions/{id}/manifest.json, with the field names of burst-core's
+ * protocol.Manifest (ARCHITECTURE.md, Step 3). task_count is the number of
+ * task files, as aji writes it.
+ */
+export interface Manifest {
+	session_id: string;
+	language: string;
+	status: SessionState;
+	tasks_total: number;
+	tasks_complete: number;
+	tasks_failed: number;
+	workers_active: number;
+	elapsed_seconds: number;
+	cost_actual: number;
+	cost_estimate_per_hour: number;
+	created_at: string;
+	updated_at: string;
+	env_hash: string;
+	library_version: string;
+	workers_requested: number;
+	workers_actual: number;
+	cpu: number;
+	memory_gb: number;
+	backend: "fargate" | "ec2";
+	spot: boolean;
+	region: string;
+	chunk_count: number;
+	task_count: number;
+}
+
+function manifestKey(sessionId: string): string {
+	return `sessions/${sessionId}/manifest.json`;
+}
+
+/** "sha256:<hex>" of the function bundle, the code the workers run. */
+export function envHash(bundle: Buffer): string {
+	return `sha256:${createHash("sha256").update(bundle).digest("hex")}`;
+}
+
+/** complete if no item failed, failed if every item failed, else partial. */
+export function finalState(errors: readonly unknown[]): SessionState {
+	const failed = errors.filter((e) => e !== null).length;
+	if (failed === 0) return "complete";
+	return failed === errors.length ? "failed" : "partial";
+}
+
+function isFinalState(status: unknown): boolean {
+	return status === "complete" || status === "failed" || status === "partial";
+}
+
+async function writeManifest(
+	s3: S3Client,
+	bucket: string,
+	m: Manifest,
+): Promise<void> {
+	await s3Put(s3, bucket, manifestKey(m.session_id), JSON.stringify(m));
+}
+
+/**
+ * Writes the manifest with `changes` and a new updated_at and returns it.
+ * Best effort, as in aji: a failed write only warns.
+ */
+async function updateManifest<M extends Partial<Manifest>>(
+	s3: S3Client,
+	bucket: string,
 	sessionId: string,
-	status: string,
-	tasksTotal: number,
-	tasksComplete: number,
-	tasksFailed: number,
-	workersActive: number,
-	elapsedSeconds: number,
-	costActual: number,
-	costEstimatePerHour: number,
-	extra?: Record<string, unknown>,
-): Record<string, unknown> {
-	return {
-		session_id: sessionId,
-		status,
-		tasks_total: tasksTotal,
-		tasks_complete: tasksComplete,
-		tasks_failed: tasksFailed,
-		workers_active: workersActive,
-		elapsed_seconds: elapsedSeconds,
-		cost_actual: costActual,
-		cost_estimate_per_hour: costEstimatePerHour,
-		...extra,
-	};
+	m: M,
+	changes: Partial<Manifest>,
+): Promise<M> {
+	const next = { ...m, ...changes, updated_at: new Date().toISOString() };
+	await s3Put(s3, bucket, manifestKey(sessionId), JSON.stringify(next)).catch(
+		(err) =>
+			stderrLine(`⚠ Could not update the manifest of ${sessionId}: ${err}`),
+	);
+	return next;
+}
+
+async function readManifest(
+	s3: S3Client,
+	bucket: string,
+	sessionId: string,
+): Promise<Partial<Manifest>> {
+	const buf = await s3Get(s3, bucket, manifestKey(sessionId));
+	return JSON.parse(buf.toString("utf-8")) as Partial<Manifest>;
 }
 
 function s3Client(cfg: Config): S3Client {
@@ -442,7 +512,40 @@ export class Session {
 		printProcessing(items.length, actualWorkers);
 		printChunks(chunkCount, items.length / chunkCount);
 
-		// Step 1: Upload tasks to S3
+		// Step 1: Write the manifest, before anything else is created
+		const createdAt = new Date().toISOString();
+		let manifest: Manifest = {
+			session_id: sessionId,
+			language: "typescript",
+			status: "initializing",
+			tasks_total: chunkCount,
+			tasks_complete: 0,
+			tasks_failed: 0,
+			workers_active: 0,
+			elapsed_seconds: 0,
+			cost_actual: 0,
+			cost_estimate_per_hour: estimateCostPerHour(
+				this._cpu,
+				this._memoryGb,
+				actualWorkers,
+			),
+			created_at: createdAt,
+			updated_at: createdAt,
+			env_hash: envHash(bundle),
+			library_version: VERSION,
+			workers_requested: this._workers,
+			workers_actual: actualWorkers,
+			cpu: this._cpu,
+			memory_gb: this._memoryGb,
+			backend: this._backend,
+			spot: this._spot,
+			region: this._cfg.region,
+			chunk_count: chunkCount,
+			task_count: chunkCount,
+		};
+		await writeManifest(s3, this._cfg.s3Bucket, manifest);
+
+		// Step 2: Upload tasks to S3
 		printSubmitting();
 		await Promise.all(
 			chunks.map((chunk, i) => {
@@ -456,30 +559,12 @@ export class Session {
 			}),
 		);
 
-		// Step 2: Write manifest
-		await s3Put(
+		manifest = await updateManifest(
 			s3,
 			this._cfg.s3Bucket,
-			`sessions/${sessionId}/manifest.json`,
-			JSON.stringify(
-				makeManifest(
-					sessionId,
-					"running",
-					chunkCount,
-					0,
-					0,
-					actualWorkers,
-					0,
-					0,
-					ratePerHour,
-					{
-						chunk_count: chunkCount,
-						cpu: this._cpu,
-						memory_gb: this._memoryGb,
-						workers_actual: actualWorkers,
-					},
-				),
-			),
+			sessionId,
+			manifest,
+			{ status: "running", workers_active: actualWorkers },
 		);
 
 		// Step 3: Launch ECS workers
@@ -500,8 +585,9 @@ export class Session {
 				? startTime + this._timeout * 1000
 				: undefined;
 
+		let statuses: string[];
 		try {
-			await this._pollUntilDone(
+			statuses = await this._pollUntilDone(
 				s3,
 				sessionId,
 				chunkCount,
@@ -539,6 +625,16 @@ export class Session {
 			elapsed / 3600,
 		);
 		printActualCost(actualCost);
+
+		const { done, failed } = countStatuses(statuses);
+		await updateManifest(s3, this._cfg.s3Bucket, sessionId, manifest, {
+			status: finalState(errors),
+			tasks_complete: done,
+			tasks_failed: failed,
+			workers_active: 0,
+			elapsed_seconds: (Date.now() - Date.parse(createdAt)) / 1000,
+			cost_actual: actualCost,
+		});
 
 		// Step 6: Cleanup (keep the manifest), also when items failed
 		await this._cleanupTasks(s3, sessionId, chunkCount).catch((err) =>
@@ -787,8 +883,11 @@ export class Session {
 		}
 	}
 
-	/** Re-reads the status of every unfinished chunk; read errors leave it unfinished. */
-	private async _refreshStatuses(
+	/**
+	 * @internal Re-reads the status of every unfinished chunk; read errors
+	 * leave it unfinished.
+	 */
+	async _refreshStatuses(
 		s3: S3Client,
 		sessionId: string,
 		statuses: string[],
@@ -966,28 +1065,46 @@ export class DetachedSession {
 		this._cfg = options.cfg;
 	}
 
+	/**
+	 * The session's status from its manifest. While the session has not
+	 * finished, the task counts come from the chunks' status files and the
+	 * elapsed time from created_at, as in aji.
+	 */
 	async status(): Promise<SessionStatus> {
 		const s3 = s3Client(this._cfg);
-		const buf = await s3Get(
-			s3,
-			this._cfg.s3Bucket,
-			`sessions/${this.sessionId}/manifest.json`,
-		);
-		const manifest = JSON.parse(buf.toString("utf-8")) as Record<
-			string,
-			unknown
-		>;
+		const m = await readManifest(s3, this._cfg.s3Bucket, this.sessionId);
+		const total = m.chunk_count ?? m.tasks_total ?? 0;
+		let complete = m.tasks_complete ?? 0;
+		let failed = m.tasks_failed ?? 0;
+		let elapsed = m.elapsed_seconds ?? 0;
+		if (!isFinalState(m.status)) {
+			const statuses = Array.from({ length: total }, () => "");
+			await this._session(m)._refreshStatuses(s3, this.sessionId, statuses);
+			({ done: complete, failed } = countStatuses(statuses));
+			const created = Date.parse(m.created_at ?? "");
+			if (!Number.isNaN(created)) elapsed = (Date.now() - created) / 1000;
+		}
 		return {
-			sessionId: manifest.session_id as string,
-			status: manifest.status as SessionStatus["status"],
-			tasksTotal: manifest.tasks_total as number,
-			tasksComplete: manifest.tasks_complete as number,
-			tasksFailed: manifest.tasks_failed as number,
-			workersActive: manifest.workers_active as number,
-			elapsedSeconds: manifest.elapsed_seconds as number,
-			costActual: manifest.cost_actual as number,
-			costEstimatePerHour: manifest.cost_estimate_per_hour as number,
+			sessionId: m.session_id ?? this.sessionId,
+			status: m.status ?? "running",
+			tasksTotal: m.tasks_total ?? total,
+			tasksComplete: complete,
+			tasksFailed: failed,
+			workersActive: m.workers_active ?? 0,
+			elapsedSeconds: elapsed,
+			costActual: m.cost_actual ?? 0,
+			costEstimatePerHour: m.cost_estimate_per_hour ?? 0,
 		};
+	}
+
+	private _session(m: Partial<Manifest>, timeout?: number): Session {
+		return new Session({
+			cfg: this._cfg,
+			workers: m.chunk_count ?? m.tasks_total ?? 1,
+			cpu: m.cpu ?? 1,
+			memoryGb: m.memory_gb ?? 1,
+			timeout,
+		});
 	}
 
 	/**
@@ -998,33 +1115,16 @@ export class DetachedSession {
 	 */
 	async collect(timeout?: number, signal?: AbortSignal): Promise<unknown[]> {
 		const s3 = s3Client(this._cfg);
-		const buf = await s3Get(
-			s3,
-			this._cfg.s3Bucket,
-			`sessions/${this.sessionId}/manifest.json`,
-		);
-		const manifest = JSON.parse(buf.toString("utf-8")) as Record<
-			string,
-			unknown
-		>;
-		const totalChunks =
-			(manifest.chunk_count as number | undefined) ??
-			(manifest.tasks_total as number);
-		const ratePerHour = (manifest.cost_estimate_per_hour as number) ?? 0;
+		const manifest = await readManifest(s3, this._cfg.s3Bucket, this.sessionId);
+		const totalChunks = manifest.chunk_count ?? manifest.tasks_total ?? 0;
+		const ratePerHour = manifest.cost_estimate_per_hour ?? 0;
 
 		const startTime = Date.now();
 		const deadline =
 			timeout !== undefined ? startTime + timeout * 1000 : undefined;
 
-		const sess = new Session({
-			cfg: this._cfg,
-			workers: totalChunks,
-			cpu: (manifest.cpu as number | undefined) ?? 1,
-			memoryGb: (manifest.memory_gb as number | undefined) ?? 1,
-			timeout,
-		});
-
-		await sess._pollUntilDone(
+		const sess = this._session(manifest, timeout);
+		const statuses = await sess._pollUntilDone(
 			s3,
 			this.sessionId,
 			totalChunks,
@@ -1040,6 +1140,18 @@ export class DetachedSession {
 			this.sessionId,
 			totalChunks,
 		);
+
+		// The final status and counts. elapsed_seconds and cost_actual are
+		// left as they are: when the workers ran is not known here.
+		if (!isFinalState(manifest.status)) {
+			const { done, failed } = countStatuses(statuses);
+			await updateManifest(s3, this._cfg.s3Bucket, this.sessionId, manifest, {
+				status: finalState(errors),
+				tasks_complete: done,
+				tasks_failed: failed,
+				workers_active: 0,
+			});
+		}
 		if (errors.some((e) => e !== null)) {
 			throw new BurstPartialError(results, errors);
 		}

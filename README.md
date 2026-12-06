@@ -114,6 +114,12 @@ const results = await ds.collect()
 await ds.cleanup()
 ```
 
+`status()` reads the session's manifest: `initializing`, `running`, `complete`,
+`partial` (some items failed) or `failed` (all did). While the session runs,
+the task counts come from the workers' status files. `map()` and `collect()`
+write the final status, task counts and (for `map()`) actual cost to the
+manifest, so `burst-core session status` reports them too.
+
 ## Options
 
 | Option | Type | Default | Description |
