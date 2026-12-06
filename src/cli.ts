@@ -32,7 +32,8 @@ Usage:
   stet session status <id>        Show session status
   stet session cleanup <id>       Clean up session resources
   stet config show                Show current config
-  stet config set <key> <value>   Set a config value
+  stet config set <key> <value>   Set one key in ~/.burst/config.json
+                                  (snake_case key, value parsed by type)
   stet version                    Print version
 
 Options:
@@ -78,22 +79,23 @@ async function cmdSession(positionals: string[]): Promise<void> {
 
 async function cmdConfig(positionals: string[]): Promise<void> {
 	const [sub, key, value] = positionals;
-	const { loadConfig, saveConfig } = await import("./config.js");
-	const cfg = await loadConfig();
+	const { loadConfig, setConfigValue } = await import("./config.js");
 
 	switch (sub) {
 		case "show":
-			process.stdout.write(`${JSON.stringify(cfg, null, 2)}\n`);
+			process.stdout.write(`${JSON.stringify(await loadConfig(), null, 2)}\n`);
 			break;
-		case "set":
+		case "set": {
 			if (!key || value === undefined) {
 				process.stderr.write("Usage: stet config set <key> <value>\n");
 				process.exit(1);
 			}
-			(cfg as unknown as Record<string, unknown>)[key] = value;
-			await saveConfig(cfg);
-			process.stdout.write(`Set ${key} = ${value}\n`);
+			const written = await setConfigValue(key, value);
+			process.stdout.write(
+				`Set ${written.key} = ${JSON.stringify(written.value)}\n`,
+			);
 			break;
+		}
 		default:
 			process.stderr.write(`Unknown config subcommand: ${sub}\n`);
 			process.exit(1);
