@@ -140,13 +140,14 @@ describe('Session', () => {
 })
 
 describe('DetachedSession.status', () => {
-  it('parses manifest from S3', async () => {
+  it('parses a finished session\'s manifest from S3', async () => {
     const cfg = makeConfig()
     const ds = new DetachedSession({ sessionId: 'ts-20260315-aabbccdd', cfg })
 
+    // A running session's counts come from its status files (session-run.test.ts).
     const manifest = {
       session_id: 'ts-20260315-aabbccdd',
-      status: 'running',
+      status: 'partial',
       tasks_total: 5,
       tasks_complete: 3,
       tasks_failed: 0,
@@ -167,7 +168,7 @@ describe('DetachedSession.status', () => {
 
     const status = await ds.status()
     expect(status.sessionId).toBe('ts-20260315-aabbccdd')
-    expect(status.status).toBe('running')
+    expect(status.status).toBe('partial')
     expect(status.tasksTotal).toBe(5)
     expect(status.tasksComplete).toBe(3)
 

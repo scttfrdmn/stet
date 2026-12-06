@@ -168,7 +168,9 @@ describe('manifest', () => {
     }
     const manifest = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>
     expect(manifest['session_id']).toBe(capturedSessionId)
-    expect(manifest['status']).toBe('running')
+    expect(manifest['status']).toBe('complete')
+    expect(manifest['language']).toBe('typescript')
+    expect(manifest['tasks_complete']).toBe(manifest['chunk_count'])
   }, 35000)
 })
 

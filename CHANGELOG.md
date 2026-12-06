@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The worker image tag is `base-<hash>-<arch>` (hash of the Dockerfile and worker) instead of a shared `base`, and `map()` looks up the image for its `arch`; a missing image is a `BurstSetupError` naming the command to run (#22)
 - The worker image is based on `node:22-slim` (#22)
 - A function that needs native `.node` modules fails with `BurstSetupError` before any AWS call instead of trying a Dockerfile the package does not ship (#22)
+- `SessionStatus.status` uses the contract's `"initializing"` instead of `"pending"` (#34)
 
 ### Removed
 
@@ -43,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `costAlert` warning is printed once per session (#39)
 - `map([])` returns `[]` without any AWS call (#40)
 - `Pool` passes the `arch` option to its sessions (#38)
+- The session manifest has every contract field (`language`, `library_version`, `env_hash`, `created_at`, `updated_at`, `workers_requested`, `backend`, `spot`, `region`, `task_count`) and is kept up to date: `initializing` before the tasks are uploaded, `running` at launch, and `complete`, `partial` or `failed` with the task counts and actual cost when `map()` or `DetachedSession.collect()` finishes. `DetachedSession.status()` counts the status files of a running session. `cost_estimate_per_hour` uses the actual worker count (#34)
 
 ## [0.1.0] - 2026-04-02
 
