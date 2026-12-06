@@ -17,7 +17,8 @@
     "node": ">=20"
   },
   "files": [
-    "dist"
+    "dist",
+    "docker"
   ],
   "dependencies": {
     "@aws-sdk/client-ec2": "^3.1063.0",

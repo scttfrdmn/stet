@@ -49,7 +49,11 @@ export class Pool {
 
 		if (!this._imageUri) {
 			const { resolveWorkerImage } = await import("./env.js");
-			this._imageUri = await resolveWorkerImage(this._bundleResult, cfg);
+			this._imageUri = await resolveWorkerImage(
+				this._bundleResult,
+				cfg,
+				this._options.arch,
+			);
 		}
 
 		const session = new Session({

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The build produces `dist/worker.cjs`, a self-contained worker (AWS SDK bundled in), and the package ships `docker/Dockerfile.worker` (#22)
+- `stet image build [--arch amd64|arm64]` builds and pushes the worker image with `burst-core image build`; `stet setup` runs `burst-core setup` (with its flags) and then builds the image (#22)
+
+### Changed
+
+- The worker image tag is `base-<hash>-<arch>` (hash of the Dockerfile and worker) instead of a shared `base`, and `map()` looks up the image for its `arch`; a missing image is a `BurstSetupError` naming the command to run (#22)
+- The worker image is based on `node:22-slim` (#22)
+- A function that needs native `.node` modules fails with `BurstSetupError` before any AWS call instead of trying a Dockerfile the package does not ship (#22)
+
+### Removed
+
+- `Dockerfile.worker.native`, which copied a `dist/worker.cjs` the build never produced (#22)
+
 ### Fixed
 
 - `BurstPartialError.results`/`.errors` and `mapTolerant()` have one entry per input item again: a failed chunk contributes one error per item, carrying the worker's `.error` text, and a legitimate `null` result counts as a success (#23)

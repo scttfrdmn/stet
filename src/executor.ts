@@ -79,7 +79,7 @@ export class Executor {
 		const bundleResult: BundleResult = await bundleFunction(
 			fn as (...args: unknown[]) => unknown,
 		);
-		const imageUri = await resolveWorkerImage(bundleResult, cfg);
+		const imageUri = await resolveWorkerImage(bundleResult, cfg, opts.arch);
 
 		const session = new Session({
 			cfg,
@@ -134,7 +134,7 @@ export class Executor {
 		const bundleResult: BundleResult = await bundleFunction(
 			fn as (...args: unknown[]) => unknown,
 		);
-		const imageUri = await resolveWorkerImage(bundleResult, cfg);
+		const imageUri = await resolveWorkerImage(bundleResult, cfg, opts.arch);
 
 		const session = new Session({
 			cfg,
