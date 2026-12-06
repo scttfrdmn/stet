@@ -9,6 +9,7 @@ import {
 	type BurstOptions,
 	assertNotInWorker,
 	parseMemoryGb,
+	validateResources,
 } from "./executor.js";
 import { Session } from "./session.js";
 
@@ -33,11 +34,13 @@ export class Pool {
 		if (items.length === 0) return [];
 
 		if (!this._cfg) {
-			const { loadConfig } = await import("./config.js");
-			this._cfg = await loadConfig();
-			if (this._options.region) {
-				this._cfg = { ...this._cfg, region: this._options.region };
-			}
+			const { loadConfig, validateConfig } = await import("./config.js");
+			const cfg = await loadConfig();
+			const merged = this._options.region
+				? { ...cfg, region: this._options.region }
+				: cfg;
+			validateConfig(merged);
+			this._cfg = merged;
 		}
 
 		const cfg = this._cfg;
@@ -46,6 +49,7 @@ export class Pool {
 		const memoryGb = this._options.memory
 			? parseMemoryGb(this._options.memory)
 			: cfg.defaultMemoryGb;
+		validateResources(workers, cpu, memoryGb);
 
 		// Re-bundle only if fn changed (a module reference compares by value)
 		const fnCast = fn as ((...args: unknown[]) => unknown) | FnRef;

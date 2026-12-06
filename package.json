@@ -25,6 +25,7 @@
     "@aws-sdk/client-ecr": "^3.0.0",
     "@aws-sdk/client-ecs": "^3.0.0",
     "@aws-sdk/client-s3": "^3.0.0",
+    "@aws-sdk/client-service-quotas": "^3.1020.0",
     "esbuild": "^0.20.0"
   },
   "devDependencies": {

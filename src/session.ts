@@ -36,13 +36,14 @@ import {
 	printQuotaWarning,
 	printStart,
 	printSubmitted,
+	printSubmitting,
 } from "./cost.js";
 import {
 	BurstCostLimitError,
 	BurstPartialError,
-	BurstQuotaError,
 	BurstTimeoutError,
 } from "./errors.js";
+import { fargateVcpuQuota, workersWithinQuota } from "./quota.js";
 import {
 	type ItemError,
 	decodeResultPayload,
@@ -420,29 +421,21 @@ export class Session {
 		const ecs = ecsClient(this._cfg);
 		const ec2 = ec2Client(this._cfg);
 
-		const actualWorkers = Math.min(this._workers, items.length);
-		const chunks = chunkItems(items, actualWorkers);
-		const chunkCount = chunks.length;
-
-		// Check quota
-		const totalVcpu = actualWorkers * this._cpu;
-		const quotaVcpu = this._cfg.fargateQuotaVcpu;
-		let usedWorkers = actualWorkers;
-		if (totalVcpu > quotaVcpu) {
-			usedWorkers = Math.floor(quotaVcpu / this._cpu);
+		// Fewer workers if the Fargate vCPU quota is short; BurstQuotaError
+		// if not even one fits (nothing has been created yet).
+		const wanted = Math.min(this._workers, items.length);
+		const quota = await fargateVcpuQuota(this._cfg, this._spot);
+		const actualWorkers = workersWithinQuota(wanted, this._cpu, quota);
+		if (actualWorkers < wanted) {
 			printQuotaWarning(
+				wanted,
+				wanted * this._cpu,
 				actualWorkers,
-				totalVcpu,
-				usedWorkers,
-				usedWorkers * this._cpu,
-			);
-			throw new BurstQuotaError(
-				actualWorkers,
-				usedWorkers,
-				"fargate_vcpu",
-				quotaVcpu,
+				actualWorkers * this._cpu,
 			);
 		}
+		const chunks = chunkItems(items, actualWorkers);
+		const chunkCount = chunks.length;
 
 		printStart(actualWorkers);
 		printCostEstimate(ratePerHour);
@@ -450,6 +443,7 @@ export class Session {
 		printChunks(chunkCount, items.length / chunkCount);
 
 		// Step 1: Upload tasks to S3
+		printSubmitting();
 		await Promise.all(
 			chunks.map((chunk, i) => {
 				const taskBuf = encodeTaskFile(bundle, chunk);
@@ -537,7 +531,7 @@ export class Session {
 		);
 
 		const elapsed = (Date.now() - startTime) / 1000;
-		printCompleted(`${elapsed.toFixed(1)}s`);
+		printCompleted(elapsed);
 		const actualCost = estimateCost(
 			this._cpu,
 			this._memoryGb,
@@ -652,7 +646,18 @@ export class Session {
 				new RunTaskCommand({
 					cluster: this._cfg.ecsCluster,
 					taskDefinition: taskDefArn,
-					launchType: this._backend === "fargate" ? "FARGATE" : "EC2",
+					// Spot runs on the FARGATE_SPOT capacity provider that
+					// burst-core setup attaches to the cluster; launchType and a
+					// capacity provider strategy are mutually exclusive.
+					...(this._spot
+						? {
+								capacityProviderStrategy: [
+									{ capacityProvider: "FARGATE_SPOT", weight: 1 },
+								],
+							}
+						: {
+								launchType: this._backend === "fargate" ? "FARGATE" : "EC2",
+							}),
 					startedBy: sessionId,
 					overrides: {
 						containerOverrides: [
@@ -751,7 +756,7 @@ export class Session {
 				}
 			}
 
-			printProgress(done + failed, chunkCount, `${elapsed.toFixed(1)}s`);
+			printProgress(done + failed, chunkCount, elapsed);
 
 			if (done + failed >= chunkCount) return statuses;
 

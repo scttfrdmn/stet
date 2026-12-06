@@ -6,6 +6,7 @@ import { vi } from 'vitest'
 import { S3Client } from '@aws-sdk/client-s3'
 import { ECSClient } from '@aws-sdk/client-ecs'
 import { EC2Client } from '@aws-sdk/client-ec2'
+import { ServiceQuotasClient } from '@aws-sdk/client-service-quotas'
 
 export interface FakeEcsTask {
   taskArn: string
@@ -31,6 +32,8 @@ export interface FakeAws {
   onRunTask?: (ev: RunTaskEvent) => void | Promise<void>
   /** Make ListTasks/DescribeTasks fail with this error. */
   ecsListError?: Error
+  /** Service Quotas values by quota code; a missing code is an error. */
+  quotas: Record<string, number>
   put(key: string, body: Buffer | string): void
   text(key: string): string | undefined
   keys(prefix?: string): string[]
@@ -61,6 +64,7 @@ export function installFakeAws(): FakeAws {
     objects: new Map(),
     calls: [],
     ecsTasks: [],
+    quotas: { 'L-3032A538': 4000, 'L-36FBB829': 4000 },
     put(key, body) {
       this.objects.set(key, Buffer.from(body))
     },
@@ -172,6 +176,19 @@ export function installFakeAws(): FakeAws {
       default:
         throw new Error(`fake ECS: unexpected ${name}`)
     }
+  }) as never)
+
+  vi.spyOn(ServiceQuotasClient.prototype, 'send').mockImplementation((async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
+    const name = cmd.constructor.name.replace(/Command$/, '')
+    fake.calls.push({ service: 'servicequotas', name, input: cmd.input })
+    if (name !== 'GetServiceQuota') throw new Error(`fake Service Quotas: unexpected ${name}`)
+    const value = fake.quotas[cmd.input.QuotaCode as string]
+    if (value === undefined) {
+      throw Object.assign(new Error('not authorized to perform servicequotas:GetServiceQuota'), {
+        name: 'AccessDeniedException',
+      })
+    }
+    return { Quota: { Value: value } }
   }) as never)
 
   vi.spyOn(EC2Client.prototype, 'send').mockImplementation((async (cmd: { constructor: { name: string }; input: Record<string, unknown> }) => {
